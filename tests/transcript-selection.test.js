@@ -56,7 +56,7 @@ test("the selection toolbar preserves selection and contains pointer events", ()
   );
   assert.match(
     source,
-    /querySelector\("\.selection-note-btn"\)[\s\S]*action: "saveNote"[\s\S]*timestamp: selectedTimestamp[\s\S]*selectedText/,
+    /querySelector\("\.selection-note-btn"\)[\s\S]*saveTranscriptNote\(\s*event\.currentTarget,\s*selectedText,\s*selectedTimestamp,\s*\)/,
   );
   assert.match(
     source,
@@ -127,6 +127,44 @@ test("the first non-YouTube navigation is checked again after commit", () => {
   assert.match(
     source,
     /chrome\.tabs\.onUpdated\.addListener\(\(tabId, changeInfo, tab\)[\s\S]*getNavigationUrl\(changeInfo, tab\)[\s\S]*handleFrontTabUrl\(url\)/,
+  );
+});
+
+test("right-clicking a transcript row opens the panel menu instead of Chrome's", () => {
+  assert.match(
+    source,
+    /transcriptList\.addEventListener\("contextmenu", \(event\) => \{\s*const row = event\.target\.closest\("\.transcript-entry"\);\s*if \(!row\) return;\s*openTranscriptContextMenu\(event, row\);/,
+    "context menu interception must stay scoped to transcript rows",
+  );
+  assert.match(
+    source,
+    /function openTranscriptContextMenu\(event, row\) \{\s*event\.preventDefault\(\);[\s\S]*?transcript-context-menu-explain[\s\S]*?>Explain<[\s\S]*?transcript-context-menu-note[\s\S]*?>Note</,
+    "the row menu must replace Chrome's menu with Explain and Note actions",
+  );
+  assert.match(
+    source,
+    /explainButton\.addEventListener\("click"[\s\S]*?showExplanation\(actionText\)/,
+    "the Explain action must reuse the explanation modal",
+  );
+  assert.match(
+    source,
+    /noteButton\.addEventListener\("click", async \(clickEvent\) => \{[\s\S]*?saveTranscriptNote\(noteButton, actionText, timestamp\)/,
+    "the Note action must save the row text at the row timestamp",
+  );
+  assert.match(
+    source,
+    /function saveTranscriptNote\(button, selectedText, timestamp\)[\s\S]*?action: "saveNote"[\s\S]*?timestamp,[\s\S]*?selectedText/,
+    "the selection toolbar and row menu must share one saveNote request",
+  );
+  assert.match(
+    source,
+    /if \(event\.button !== 0\) return;\s+const selection = window\.getSelection\(\);/,
+    "right-click must not re-open the selection toolbar over the context menu",
+  );
+  assert.doesNotMatch(
+    source,
+    /document\.addEventListener\(\s*"contextmenu"/,
+    "other panel areas must keep Chrome's normal context menu",
   );
 });
 

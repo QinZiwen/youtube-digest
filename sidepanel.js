@@ -109,6 +109,7 @@ let pendingTranscriptViewState = null;
 let transcriptViewStateSaveTimer = null;
 let isRestoringTranscriptView = false;
 let selectionActionsController = null;
+let transcriptContextMenu = null;
 let lastTranscriptScrollTop = 0;
 
 // ============================================================
@@ -623,6 +624,7 @@ function setupEventListeners() {
     });
   });
   setupTranscriptSearch();
+  setupTranscriptContextMenu();
 
   // pagehide also covers closing the side panel without a tab change.
   window.addEventListener("pagehide", () => {
@@ -1904,6 +1906,143 @@ function sanitizeFilename(str) {
 }
 
 // ============================================================
+// TRANSCRIPT CONTEXT MENU
+// ============================================================
+
+/** Closes the transcript's custom right-click menu if it is open. */
+function closeTranscriptContextMenu() {
+  if (!transcriptContextMenu) return;
+  transcriptContextMenu.remove();
+  transcriptContextMenu = null;
+}
+
+/**
+ * Returns the text a row action applies to. A live selection fully inside the
+ * row wins; otherwise the row's English text (falling back to the translation
+ * when the panel shows Chinese only) is used.
+ */
+function getTranscriptContextMenuText(row) {
+  const selection = window.getSelection();
+  const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+  const selectedText = selection?.toString().trim() || "";
+  if (
+    selectedText &&
+    range &&
+    row.contains(range.startContainer) &&
+    row.contains(range.endContainer)
+  ) {
+    return selectedText;
+  }
+
+  const content =
+    row.querySelector(".transcript-original") ||
+    row.querySelector(".transcript-text") ||
+    row.querySelector(".transcript-translation");
+  return content?.textContent.trim() || "";
+}
+
+/**
+ * Opens the panel's own menu over a transcript row. Chrome's page menu was
+ * suppressed for the row, so this replaces it with transcript actions.
+ */
+function openTranscriptContextMenu(event, row) {
+  event.preventDefault();
+  event.stopPropagation();
+  closeTranscriptContextMenu();
+  // The row menu replaces the selection toolbar for this gesture, but the
+  // selection itself stays so Explain can act on the selected words.
+  dismissSelectionActions();
+
+  const actionText = getTranscriptContextMenuText(row);
+  const rowSeconds = Number(row.dataset.seconds);
+  const timestamp = Number.isFinite(rowSeconds) ? rowSeconds : 0;
+  const menu = document.createElement("div");
+  menu.id = "transcriptContextMenu";
+  menu.className = "transcript-context-menu";
+  menu.setAttribute("role", "menu");
+  menu.innerHTML = `
+    <button class="transcript-context-menu-item transcript-context-menu-explain" type="button" role="menuitem">Explain</button>
+    <button class="transcript-context-menu-item transcript-context-menu-note" type="button" role="menuitem">Note</button>
+  `;
+  menu.style.left = `${event.clientX}px`;
+  menu.style.top = `${event.clientY}px`;
+  document.body.appendChild(menu);
+
+  // Keep the menu inside the panel when the click lands near an edge.
+  const rect = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(
+    8,
+    Math.min(event.clientX, window.innerWidth - rect.width - 8),
+  )}px`;
+  menu.style.top = `${Math.max(
+    8,
+    Math.min(event.clientY, window.innerHeight - rect.height - 8),
+  )}px`;
+
+  transcriptContextMenu = menu;
+
+  const explainButton = menu.querySelector(".transcript-context-menu-explain");
+  const noteButton = menu.querySelector(".transcript-context-menu-note");
+  explainButton.disabled = !actionText;
+  noteButton.disabled = !actionText || !currentVideoId;
+
+  explainButton.addEventListener("click", (clickEvent) => {
+    clickEvent.preventDefault();
+    clickEvent.stopPropagation();
+    closeTranscriptContextMenu();
+    if (!actionText) return;
+    dismissSelectionActions();
+    showExplanation(actionText);
+  });
+
+  noteButton.addEventListener("click", async (clickEvent) => {
+    clickEvent.preventDefault();
+    clickEvent.stopPropagation();
+    if (noteButton.disabled) return;
+
+    explainButton.disabled = true;
+    const saved = await saveTranscriptNote(noteButton, actionText, timestamp);
+    // Keep the menu up long enough to read "Saved" or "Error", then dismiss.
+    setTimeout(closeTranscriptContextMenu, saved ? 900 : 1500);
+  });
+
+  explainButton.focus();
+}
+
+/**
+ * Wires right-clicks on transcript rows and the listeners that dismiss the
+ * menu. Only rows are intercepted, so every other panel surface keeps
+ * Chrome's normal context menu.
+ */
+function setupTranscriptContextMenu() {
+  const transcriptList = document.getElementById("transcriptList");
+  if (!transcriptList) return;
+
+  // Delegation keeps working after every transcript re-render.
+  transcriptList.addEventListener("contextmenu", (event) => {
+    const row = event.target.closest(".transcript-entry");
+    if (!row) return;
+    openTranscriptContextMenu(event, row);
+  });
+
+  // A press outside the menu dismisses it; a press inside must reach the item.
+  document.addEventListener("mousedown", (event) => {
+    if (transcriptContextMenu && !transcriptContextMenu.contains(event.target)) {
+      closeTranscriptContextMenu();
+    }
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeTranscriptContextMenu();
+  });
+
+  document
+    .getElementById("contentArea")
+    ?.addEventListener("scroll", closeTranscriptContextMenu);
+  window.addEventListener("resize", closeTranscriptContextMenu);
+}
+
+// ============================================================
 // TEXT SELECTION ACTIONS
 // ============================================================
 
@@ -1964,10 +2103,12 @@ function setupExplainFeature() {
     event.stopPropagation();
   });
 
-  // Listen for text selection
+  // Listen for text selection. Right-click belongs to the transcript context
+  // menu, so it must not re-open the selection toolbar over it.
   document.addEventListener(
     "mouseup",
-    () => {
+    (event) => {
+      if (event.button !== 0) return;
       const selection = window.getSelection();
       const text = selection?.toString().trim() || "";
       const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
@@ -2035,43 +2176,61 @@ function setupExplainFeature() {
     .addEventListener("click", async (event) => {
       event.preventDefault();
       event.stopPropagation();
-      if (!selectedText || !currentVideoId) return;
-
-      const button = event.currentTarget;
-      const originalText = button.textContent;
-      button.textContent = "Saving...";
-      button.disabled = true;
-
-      try {
-        const result = await chrome.runtime.sendMessage({
-          action: "saveNote",
-          videoId: currentVideoId,
-          timestamp: selectedTimestamp,
-          videoTitle: currentVideoTitle,
-          channelName: currentChannelName,
-          selectedText,
-        });
-
-        if (!result?.success) {
-          throw new Error(result?.error || "Could not save note");
-        }
-
-        button.textContent = "Saved";
-        loadNotes(currentVideoId);
+      const saved = await saveTranscriptNote(
+        event.currentTarget,
+        selectedText,
+        selectedTimestamp,
+      );
+      if (saved) {
         setTimeout(() => {
           tooltip.style.display = "none";
-          button.textContent = originalText;
-          button.disabled = false;
         }, 900);
-      } catch (error) {
-        console.error("[YouTube Digest] Save selected note error:", error);
-        button.textContent = "Error";
-        setTimeout(() => {
-          button.textContent = originalText;
-          button.disabled = false;
-        }, 1500);
       }
     });
+}
+
+/**
+ * Saves a timestamped note for transcript text and reports progress on the
+ * button that triggered it. Returns true on success so each surface (selection
+ * toolbar, row context menu) can dismiss itself after the feedback is read.
+ */
+async function saveTranscriptNote(button, selectedText, timestamp) {
+  if (!selectedText || !currentVideoId) return false;
+
+  const originalText = button.textContent;
+  button.textContent = "Saving...";
+  button.disabled = true;
+
+  try {
+    const result = await chrome.runtime.sendMessage({
+      action: "saveNote",
+      videoId: currentVideoId,
+      timestamp,
+      videoTitle: currentVideoTitle,
+      channelName: currentChannelName,
+      selectedText,
+    });
+
+    if (!result?.success) {
+      throw new Error(result?.error || "Could not save note");
+    }
+
+    button.textContent = "Saved";
+    loadNotes(currentVideoId);
+    setTimeout(() => {
+      button.textContent = originalText;
+      button.disabled = false;
+    }, 900);
+    return true;
+  } catch (error) {
+    console.error("[YouTube Digest] Save selected note error:", error);
+    button.textContent = "Error";
+    setTimeout(() => {
+      button.textContent = originalText;
+      button.disabled = false;
+    }, 1500);
+    return false;
+  }
 }
 
 /**
