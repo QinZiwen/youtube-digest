@@ -32,7 +32,8 @@ let errorAction = null;
 // --- Translation state ---
 // The universal language control supports original content, Chinese, and an
 // aligned bilingual view across Transcript, Overview, and Notes.
-let currentTranscriptMode = "original";
+let currentTranscriptMode = "bilingual";
+const DEFAULT_TRANSCRIPT_MODE = "bilingual";
 const DISPLAY_LANGUAGE_MODE_KEY = "ytd_display_language_modes_by_video";
 const DISPLAY_LANGUAGE_MODES = new Set(["original", "zh", "bilingual"]);
 let translationGeneration = 0; // Invalidates responses from older UI modes/videos.
@@ -98,6 +99,8 @@ function sendTranslationMessage(message) {
 let autoScrollEnabled = true; // True = scroll transcript to follow video playback
 let autoScrollInterval = null; // setInterval ID for polling video time
 let lastAutoScrollTime = 0; // Timestamp of last programmatic scroll (ignores scroll events within 1s)
+// Karaoke word highlighting needs finer ticks than the one-second seeking.
+const PLAYBACK_POLL_INTERVAL_MS = 200;
 
 // --- Transcript reading position state ---
 // Session storage survives a side panel close but clears when Chrome closes.
@@ -106,6 +109,7 @@ let pendingTranscriptViewState = null;
 let transcriptViewStateSaveTimer = null;
 let isRestoringTranscriptView = false;
 let selectionActionsController = null;
+let transcriptContextMenu = null;
 let lastTranscriptScrollTop = 0;
 
 // ============================================================
@@ -177,6 +181,7 @@ function groupTranscriptEntries(entries, limits = TRANSCRIPT_SEGMENT_LIMITS) {
     const sentenceParts =
       text.match(/[^.!?;:,。！？；：，]+(?:[.!?;:,。！？；：，]+["')\]”’）】」』]*|$)/g) ||
       [text];
+    const firstPieceIndex = pieces.length;
     let consumedChars = 0;
 
     sentenceParts.forEach((sentencePart) => {
@@ -184,19 +189,33 @@ function groupTranscriptEntries(entries, limits = TRANSCRIPT_SEGMENT_LIMITS) {
       if (!cleanPart) return;
       const oversizedParts = splitOversizedThought(cleanPart, limits.maxChars);
       oversizedParts.forEach((part, partIndex) => {
-        const ratio = text.length ? Math.min(1, consumedChars / text.length) : 0;
+        const startRatio = text.length
+          ? Math.min(1, consumedChars / text.length)
+          : 0;
+        consumedChars += part.length + 1;
+        const endRatio = text.length
+          ? Math.min(1, consumedChars / text.length)
+          : 0;
         pieces.push({
           text: part,
-          start: start + duration * ratio,
+          start: start + duration * startRatio,
+          // Piece end feeds karaoke word timing. Missing durations are resolved
+          // from the next piece or the segment end in the renderer.
+          end: duration > 0 ? start + duration * endRatio : null,
           semanticEnd:
             /[.!?。！？]["')\]”’）】」』]*$/.test(part) ||
             oversizedParts.length > 1,
           clauseEnd: /[;:,；：，]["')\]”’）】」』]*$/.test(part),
           sourceOrder: `${entryIndex}:${partIndex}`,
         });
-        consumedChars += part.length + 1;
       });
     });
+
+    // Anchor the cue end to the caption's own duration instead of the final
+    // character ratio, so word timing cannot drift short.
+    if (duration > 0 && pieces.length > firstPieceIndex) {
+      pieces[pieces.length - 1].end = start + duration;
+    }
   });
 
   const grouped = [];
@@ -206,17 +225,27 @@ function groupTranscriptEntries(entries, limits = TRANSCRIPT_SEGMENT_LIMITS) {
     if (!current || !current.text.trim()) return;
     const index = grouped.length;
     const text = normalizeCaptionText(current.text);
+    const lastPiece = current.pieces[current.pieces.length - 1];
     grouped.push({
       id: `segment-${index}-${Math.round(current.start * 1000)}`,
       start: current.start,
+      end: Number.isFinite(lastPiece?.end) ? lastPiece.end : null,
       text,
       texts: [text],
+      // Caption-level piece boundaries let karaoke timing stay aligned inside
+      // multi-caption segments without changing the visible text.
+      pieces: current.pieces,
     });
     current = null;
   };
 
   pieces.forEach((piece) => {
-    if (!current) current = { start: piece.start, text: "" };
+    if (!current) current = { start: piece.start, text: "", pieces: [] };
+    current.pieces.push({
+      text: piece.text,
+      start: piece.start,
+      end: piece.end,
+    });
     current.text = normalizeCaptionText(`${current.text} ${piece.text}`);
     const elapsed = Math.max(0, piece.start - current.start);
     const comfortablySized = current.text.length >= limits.minChars;
@@ -249,11 +278,179 @@ function groupTranscriptEntries(entries, limits = TRANSCRIPT_SEGMENT_LIMITS) {
 }
 
 // ============================================================
+// KARAOKE WORD SYNC (English original text only)
+// ============================================================
+// Supadata captions carry cue-level timestamps, not word timestamps. Word
+// windows are therefore estimated by spreading each caption piece across its
+// words. This only decorates the English original text; translations, Notes,
+// Overview, and every other surface stay untouched.
+
+const KARAOKE_WORDS_PER_SECOND = 2.5;
+
+/** True when the fetched transcript is English (the product's only source lang). */
+function isEnglishTranscript() {
+  const language = String(
+    currentTranscriptLanguage || currentTranscript?.[0]?.language || "",
+  ).toLowerCase();
+  return !language || language === "en" || language.startsWith("en-");
+}
+
+/** Karaoke runs only when the English original is actually visible. */
+function isKaraokeEnabled() {
+  return (
+    Boolean(currentTranscript) &&
+    (currentTranscriptMode === "original" ||
+      currentTranscriptMode === "bilingual") &&
+    isEnglishTranscript()
+  );
+}
+
+function hasKaraokeWordChars(token) {
+  return /[A-Za-z0-9À-ɏ]/.test(token);
+}
+
+/**
+ * Splits text into whitespace-delimited words, skipping inline tags and
+ * punctuation-only tokens so timing stays aligned with what is highlighted.
+ */
+function tokenizeKaraokeWords(text) {
+  const tokens = [];
+  const matcher = /<[^>]*>|[^\s<]+/g;
+  let match;
+  while ((match = matcher.exec(String(text || "")))) {
+    if (match[0].startsWith("<")) continue;
+    if (!hasKaraokeWordChars(match[0])) continue;
+    tokens.push(match[0]);
+  }
+  return tokens;
+}
+
+/** Longer words and clause ends get a slightly larger share of the cue time. */
+function karaokeWordWeight(token) {
+  const letters = String(token).replace(/[^A-Za-z0-9']/g, "");
+  let weight = Math.max(1, letters.length);
+  if (/[.!?]["')\]”’）】」』]*$/.test(token)) weight += 2;
+  else if (/[,;:]["')\]”’）】」』]*$/.test(token)) weight += 1;
+  return weight;
+}
+
+function estimateKaraokeSegmentEnd(segment, start) {
+  const words = tokenizeKaraokeWords(segment?.text).length;
+  return start + Math.max(1.2, words / KARAOKE_WORDS_PER_SECOND);
+}
+
+/**
+ * Estimates one [start, end] window per visible word. Caption pieces provide
+ * cue-level boundaries; words inside a piece are spread by weight. A source
+ * that was repunctuated into a different token count falls back to one even
+ * spread across the whole segment.
+ *
+ * @param {string} text - The displayed English text
+ * @param {Object} segment - Grouped segment with start, end, and pieces
+ * @returns {Array<{start:number, end:number}>}
+ */
+function buildWordTimings(text, segment) {
+  const tokens = tokenizeKaraokeWords(text);
+  if (!tokens.length || !segment) return [];
+
+  const start = Math.max(0, Number(segment.start) || 0);
+  const rawEnd = Number(segment.end);
+  const end =
+    Number.isFinite(rawEnd) && rawEnd > start
+      ? rawEnd
+      : estimateKaraokeSegmentEnd(segment, start);
+
+  const pieces = Array.isArray(segment.pieces) ? segment.pieces : [];
+  const pieceWordCounts = pieces.map(
+    (piece) => tokenizeKaraokeWords(piece.text).length,
+  );
+  const pieceTotal = pieceWordCounts.reduce((sum, count) => sum + count, 0);
+
+  const slices = [];
+  let sliceWordCounts = [];
+  if (pieces.length && pieceTotal === tokens.length) {
+    sliceWordCounts = pieceWordCounts;
+    pieces.forEach((piece, index) => {
+      const pieceStart = Number(piece.start);
+      const pieceEnd = Number(piece.end);
+      const nextStart = Number(pieces[index + 1]?.start);
+      const sliceStart = Math.min(
+        end,
+        Math.max(start, Number.isFinite(pieceStart) ? pieceStart : start),
+      );
+      let sliceEnd = Number.isFinite(pieceEnd) ? pieceEnd : nextStart;
+      if (!Number.isFinite(sliceEnd) || sliceEnd < sliceStart) sliceEnd = end;
+      slices.push({
+        start: sliceStart,
+        end: Math.max(sliceStart, Math.min(end, sliceEnd)),
+      });
+    });
+  } else {
+    sliceWordCounts = [tokens.length];
+    slices.push({ start, end });
+  }
+
+  const timings = [];
+  let tokenIndex = 0;
+  // Caption cues can overlap slightly. Enforce a monotonic cursor so two
+  // words are never highlighted as current at the same time.
+  let cursor = start;
+  slices.forEach((slice, index) => {
+    const words = tokens.slice(tokenIndex, tokenIndex + sliceWordCounts[index]);
+    tokenIndex += words.length;
+    if (!words.length) return;
+    const weights = words.map(karaokeWordWeight);
+    const totalWeight = weights.reduce((sum, weight) => sum + weight, 0) || 1;
+    const sliceStart = Math.max(slice.start, cursor);
+    const sliceEnd = Math.max(slice.end, sliceStart);
+    const sliceDuration = sliceEnd - sliceStart;
+    let wordCursor = sliceStart;
+    words.forEach((token, wordIndex) => {
+      const wordEnd =
+        wordIndex === words.length - 1
+          ? sliceEnd
+          : wordCursor + (sliceDuration * weights[wordIndex]) / totalWeight;
+      timings.push({ start: wordCursor, end: wordEnd });
+      wordCursor = wordEnd;
+    });
+    cursor = sliceEnd;
+  });
+
+  return timings;
+}
+
+/**
+ * Wraps each English word in a span carrying its estimated time window. The
+ * text is escaped by renderSubtitleInlineMarkup first, so only the allowlisted
+ * inline tags survive and word content stays safe.
+ */
+function renderKaraokeInlineMarkup(text, timings) {
+  const html = renderSubtitleInlineMarkup(text);
+  if (!Array.isArray(timings) || !timings.length) return html;
+
+  let wordIndex = 0;
+  return html.replace(/(<[^>]+>)|([^\s<]+)/g, (match, tag, word) => {
+    if (tag) return tag;
+    if (!hasKaraokeWordChars(word)) return word;
+    const timing = timings[wordIndex];
+    wordIndex += 1;
+    if (!timing) return word;
+    return `<span class="karaoke-word" data-karaoke-start="${timing.start.toFixed(3)}" data-karaoke-end="${timing.end.toFixed(3)}">${word}</span>`;
+  });
+}
+
+/** Renders the English original, with karaoke spans only when eligible. */
+function renderOriginalTranscriptText(text, segment) {
+  if (!isKaraokeEnabled()) return renderSubtitleInlineMarkup(text);
+  return renderKaraokeInlineMarkup(text, buildWordTimings(text, segment));
+}
+
+// ============================================================
 // INITIALIZATION
 // ============================================================
 
 document.addEventListener("DOMContentLoaded", async () => {
-  setTranscriptModeButtons("original");
+  setTranscriptModeButtons(DEFAULT_TRANSCRIPT_MODE);
   setupEventListeners();
   await evictOldCacheEntries(20);
 
@@ -427,6 +624,7 @@ function setupEventListeners() {
     });
   });
   setupTranscriptSearch();
+  setupTranscriptContextMenu();
 
   // pagehide also covers closing the side panel without a tab change.
   window.addEventListener("pagehide", () => {
@@ -607,7 +805,7 @@ async function startDigest(videoId, videoUrl) {
     // Restore semantic-segment translations from persistent storage.
     if (cached.paragraphCache) {
       for (const [key, value] of Object.entries(cached.paragraphCache)) {
-        transcriptParagraphCache.set(key, value);
+        transcriptParagraphCache.set(key, normalizeTranscriptCacheEntry(value));
       }
     }
     if (cached.interfaceCache) {
@@ -1080,10 +1278,14 @@ function renderTranscript() {
     const minutes = Math.floor(group.start / 60);
     const seconds = Math.floor(group.start % 60);
     const timestamp = `${minutes}:${String(seconds).padStart(2, "0")}`;
+    const entry = getTranscriptCacheEntry(group);
+    const displayText = entry.source || group.text;
 
     div.innerHTML = `
       <span class="transcript-time">${timestamp}</span>
-      <span class="transcript-text">${renderSubtitleInlineMarkup(group.text)}</span>
+      <span class="transcript-copy">
+        <span class="transcript-text">${renderOriginalTranscriptText(displayText, group)}</span>
+      </span>
     `;
 
     div.addEventListener("click", (event) =>
@@ -1333,14 +1535,25 @@ function setupTranscriptSearch() {
 }
 
 function getDisplayedTranscriptText() {
-  if (currentTranscriptMode === "original") return currentTranscriptText || "";
-  return getActiveTranscriptSegments()
+  const segments = getActiveTranscriptSegments();
+  if (currentTranscriptMode === "original") {
+    if (!segments.length) return currentTranscriptText || "";
+    const hasPunctuated = segments.some((segment) => getCachedSource(segment));
+    if (!hasPunctuated) return currentTranscriptText || "";
+    return segments
+      .map((segment) => transcriptSourceForDisplay(segment))
+      .join("\n\n");
+  }
+  return segments
     .map((segment) => {
-      const translated = transcriptParagraphCache.get(
-        transcriptTranslationCacheKey(segment),
-      );
-      if (currentTranscriptMode === "zh") return translated || segment.text;
-      return translated ? `${segment.text}\n${translated}` : segment.text;
+      const entry = getTranscriptCacheEntry(segment);
+      const sourceText = entry.source || segment.text;
+      if (currentTranscriptMode === "zh") {
+        return entry.translation || sourceText;
+      }
+      return entry.translation
+        ? `${sourceText}\n${entry.translation}`
+        : sourceText;
     })
     .join("\n\n");
 }
@@ -1693,6 +1906,143 @@ function sanitizeFilename(str) {
 }
 
 // ============================================================
+// TRANSCRIPT CONTEXT MENU
+// ============================================================
+
+/** Closes the transcript's custom right-click menu if it is open. */
+function closeTranscriptContextMenu() {
+  if (!transcriptContextMenu) return;
+  transcriptContextMenu.remove();
+  transcriptContextMenu = null;
+}
+
+/**
+ * Returns the text a row action applies to. A live selection fully inside the
+ * row wins; otherwise the row's English text (falling back to the translation
+ * when the panel shows Chinese only) is used.
+ */
+function getTranscriptContextMenuText(row) {
+  const selection = window.getSelection();
+  const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+  const selectedText = selection?.toString().trim() || "";
+  if (
+    selectedText &&
+    range &&
+    row.contains(range.startContainer) &&
+    row.contains(range.endContainer)
+  ) {
+    return selectedText;
+  }
+
+  const content =
+    row.querySelector(".transcript-original") ||
+    row.querySelector(".transcript-text") ||
+    row.querySelector(".transcript-translation");
+  return content?.textContent.trim() || "";
+}
+
+/**
+ * Opens the panel's own menu over a transcript row. Chrome's page menu was
+ * suppressed for the row, so this replaces it with transcript actions.
+ */
+function openTranscriptContextMenu(event, row) {
+  event.preventDefault();
+  event.stopPropagation();
+  closeTranscriptContextMenu();
+  // The row menu replaces the selection toolbar for this gesture, but the
+  // selection itself stays so Explain can act on the selected words.
+  dismissSelectionActions();
+
+  const actionText = getTranscriptContextMenuText(row);
+  const rowSeconds = Number(row.dataset.seconds);
+  const timestamp = Number.isFinite(rowSeconds) ? rowSeconds : 0;
+  const menu = document.createElement("div");
+  menu.id = "transcriptContextMenu";
+  menu.className = "transcript-context-menu";
+  menu.setAttribute("role", "menu");
+  menu.innerHTML = `
+    <button class="transcript-context-menu-item transcript-context-menu-explain" type="button" role="menuitem">Explain</button>
+    <button class="transcript-context-menu-item transcript-context-menu-note" type="button" role="menuitem">Note</button>
+  `;
+  menu.style.left = `${event.clientX}px`;
+  menu.style.top = `${event.clientY}px`;
+  document.body.appendChild(menu);
+
+  // Keep the menu inside the panel when the click lands near an edge.
+  const rect = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(
+    8,
+    Math.min(event.clientX, window.innerWidth - rect.width - 8),
+  )}px`;
+  menu.style.top = `${Math.max(
+    8,
+    Math.min(event.clientY, window.innerHeight - rect.height - 8),
+  )}px`;
+
+  transcriptContextMenu = menu;
+
+  const explainButton = menu.querySelector(".transcript-context-menu-explain");
+  const noteButton = menu.querySelector(".transcript-context-menu-note");
+  explainButton.disabled = !actionText;
+  noteButton.disabled = !actionText || !currentVideoId;
+
+  explainButton.addEventListener("click", (clickEvent) => {
+    clickEvent.preventDefault();
+    clickEvent.stopPropagation();
+    closeTranscriptContextMenu();
+    if (!actionText) return;
+    dismissSelectionActions();
+    showExplanation(actionText);
+  });
+
+  noteButton.addEventListener("click", async (clickEvent) => {
+    clickEvent.preventDefault();
+    clickEvent.stopPropagation();
+    if (noteButton.disabled) return;
+
+    explainButton.disabled = true;
+    const saved = await saveTranscriptNote(noteButton, actionText, timestamp);
+    // Keep the menu up long enough to read "Saved" or "Error", then dismiss.
+    setTimeout(closeTranscriptContextMenu, saved ? 900 : 1500);
+  });
+
+  explainButton.focus();
+}
+
+/**
+ * Wires right-clicks on transcript rows and the listeners that dismiss the
+ * menu. Only rows are intercepted, so every other panel surface keeps
+ * Chrome's normal context menu.
+ */
+function setupTranscriptContextMenu() {
+  const transcriptList = document.getElementById("transcriptList");
+  if (!transcriptList) return;
+
+  // Delegation keeps working after every transcript re-render.
+  transcriptList.addEventListener("contextmenu", (event) => {
+    const row = event.target.closest(".transcript-entry");
+    if (!row) return;
+    openTranscriptContextMenu(event, row);
+  });
+
+  // A press outside the menu dismisses it; a press inside must reach the item.
+  document.addEventListener("mousedown", (event) => {
+    if (transcriptContextMenu && !transcriptContextMenu.contains(event.target)) {
+      closeTranscriptContextMenu();
+    }
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeTranscriptContextMenu();
+  });
+
+  document
+    .getElementById("contentArea")
+    ?.addEventListener("scroll", closeTranscriptContextMenu);
+  window.addEventListener("resize", closeTranscriptContextMenu);
+}
+
+// ============================================================
 // TEXT SELECTION ACTIONS
 // ============================================================
 
@@ -1753,10 +2103,12 @@ function setupExplainFeature() {
     event.stopPropagation();
   });
 
-  // Listen for text selection
+  // Listen for text selection. Right-click belongs to the transcript context
+  // menu, so it must not re-open the selection toolbar over it.
   document.addEventListener(
     "mouseup",
-    () => {
+    (event) => {
+      if (event.button !== 0) return;
       const selection = window.getSelection();
       const text = selection?.toString().trim() || "";
       const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
@@ -1824,43 +2176,61 @@ function setupExplainFeature() {
     .addEventListener("click", async (event) => {
       event.preventDefault();
       event.stopPropagation();
-      if (!selectedText || !currentVideoId) return;
-
-      const button = event.currentTarget;
-      const originalText = button.textContent;
-      button.textContent = "Saving...";
-      button.disabled = true;
-
-      try {
-        const result = await chrome.runtime.sendMessage({
-          action: "saveNote",
-          videoId: currentVideoId,
-          timestamp: selectedTimestamp,
-          videoTitle: currentVideoTitle,
-          channelName: currentChannelName,
-          selectedText,
-        });
-
-        if (!result?.success) {
-          throw new Error(result?.error || "Could not save note");
-        }
-
-        button.textContent = "Saved";
-        loadNotes(currentVideoId);
+      const saved = await saveTranscriptNote(
+        event.currentTarget,
+        selectedText,
+        selectedTimestamp,
+      );
+      if (saved) {
         setTimeout(() => {
           tooltip.style.display = "none";
-          button.textContent = originalText;
-          button.disabled = false;
         }, 900);
-      } catch (error) {
-        console.error("[YouTube Digest] Save selected note error:", error);
-        button.textContent = "Error";
-        setTimeout(() => {
-          button.textContent = originalText;
-          button.disabled = false;
-        }, 1500);
       }
     });
+}
+
+/**
+ * Saves a timestamped note for transcript text and reports progress on the
+ * button that triggered it. Returns true on success so each surface (selection
+ * toolbar, row context menu) can dismiss itself after the feedback is read.
+ */
+async function saveTranscriptNote(button, selectedText, timestamp) {
+  if (!selectedText || !currentVideoId) return false;
+
+  const originalText = button.textContent;
+  button.textContent = "Saving...";
+  button.disabled = true;
+
+  try {
+    const result = await chrome.runtime.sendMessage({
+      action: "saveNote",
+      videoId: currentVideoId,
+      timestamp,
+      videoTitle: currentVideoTitle,
+      channelName: currentChannelName,
+      selectedText,
+    });
+
+    if (!result?.success) {
+      throw new Error(result?.error || "Could not save note");
+    }
+
+    button.textContent = "Saved";
+    loadNotes(currentVideoId);
+    setTimeout(() => {
+      button.textContent = originalText;
+      button.disabled = false;
+    }, 900);
+    return true;
+  } catch (error) {
+    console.error("[YouTube Digest] Save selected note error:", error);
+    button.textContent = "Error";
+    setTimeout(() => {
+      button.textContent = originalText;
+      button.disabled = false;
+    }, 1500);
+    return false;
+  }
 }
 
 /**
@@ -1910,22 +2280,79 @@ async function showExplanation(selectedText) {
     });
 
     const contentDiv = document.getElementById("explanationContent");
-    if (result.success) {
-      contentDiv.innerHTML = `<div class="explain-text">${escapeHtml(result.explanation).replace(/\n\n/g, "</p><p>").replace(/\n/g, "<br>")}</div>`;
+    if (!contentDiv) return;
+    if (result?.success) {
+      contentDiv.innerHTML = renderExplanationContent(result);
     } else {
-      contentDiv.innerHTML = `<div class="explain-error">Failed to get explanation: ${escapeHtml(result.error)}</div>`;
+      contentDiv.innerHTML = `<div class="explain-error">Failed to get explanation: ${escapeHtml(result?.error || "Unknown error")}</div>`;
     }
   } catch (error) {
     const contentDiv = document.getElementById("explanationContent");
+    if (!contentDiv) return;
     contentDiv.innerHTML = `<div class="explain-error">Error: ${escapeHtml(error.message)}</div>`;
   }
+}
+
+function renderExplanationParagraph(text) {
+  return escapeHtml(text).replace(/\n\n/g, "</p><p>").replace(/\n/g, "<br>");
+}
+
+/**
+ * Renders the Explain modal body: English explanation, Chinese explanation,
+ * and optional vocabulary and grammar notes from the same request.
+ */
+function renderExplanationContent(result) {
+  const explanation =
+    typeof result?.explanation === "string" ? result.explanation.trim() : "";
+  const translation =
+    typeof result?.translation === "string" ? result.translation.trim() : "";
+  const vocabulary = normalizeExplainVocabularyList(result?.vocabulary);
+  const grammar = normalizeGrammarList(result?.grammar);
+
+  const parts = [];
+  if (explanation) {
+    parts.push(
+      `<div class="explain-text">${renderExplanationParagraph(explanation)}</div>`,
+    );
+  }
+  if (translation) {
+    parts.push(
+      `<div class="explain-translation">${renderExplanationParagraph(translation)}</div>`,
+    );
+  }
+
+  if (vocabulary.length) {
+    const items = vocabulary
+      .map(
+        (item) =>
+          `<li class="explain-notes-item"><span class="explain-notes-term">${escapeHtml(item.term)}</span><span class="explain-notes-english">${escapeHtml(item.english)}</span><span class="explain-notes-chinese">${escapeHtml(item.chinese)}</span></li>`,
+      )
+      .join("");
+    parts.push(
+      `<section class="explain-notes-group"><h3 class="explain-notes-label">Vocabulary</h3><ul class="explain-notes-list">${items}</ul></section>`,
+    );
+  }
+  if (grammar.length) {
+    const items = grammar
+      .map(
+        (item) =>
+          `<li class="explain-notes-item"><span class="explain-notes-term">${escapeHtml(item.point)}</span><span class="explain-notes-chinese">${escapeHtml(item.explanation)}</span></li>`,
+      )
+      .join("");
+    parts.push(
+      `<section class="explain-notes-group"><h3 class="explain-notes-label">Grammar</h3><ul class="explain-notes-list">${items}</ul></section>`,
+    );
+  }
+  return parts.join("");
 }
 
 /**
  * Gets surrounding context from the transcript for the selected text.
  */
 function getTranscriptContext(selectedText) {
-  const fullText = currentTranscriptText || "";
+  // Selection comes from the visible (possibly punctuated) transcript, so look
+  // up context in the same displayed text before falling back to the raw feed.
+  const fullText = getDisplayedTranscriptText() || currentTranscriptText || "";
   const index = fullText.indexOf(selectedText);
 
   if (index === -1) return "";
@@ -2241,8 +2668,11 @@ function startPlaybackTracking() {
   document.getElementById("followPlaybackBtn").style.display =
     willRestoreReadingPosition ? "block" : "none";
 
-  // Poll video time every 500ms
-  autoScrollInterval = setInterval(() => playbackTrackingTick(), 500);
+  // Poll video time often enough for karaoke word highlighting.
+  autoScrollInterval = setInterval(
+    () => playbackTrackingTick(),
+    PLAYBACK_POLL_INTERVAL_MS,
+  );
 
   // Listen for manual scrolls on the content area
   const contentArea = document.getElementById("contentArea");
@@ -2268,6 +2698,7 @@ function stopPlaybackTracking() {
     .querySelectorAll(".transcript-entry.active-playback")
     .forEach((el) => {
       el.classList.remove("active-playback");
+      clearKaraokeHighlight(el);
     });
 }
 
@@ -2322,13 +2753,15 @@ function highlightActiveEntry(currentSeconds) {
   const entries = transcriptList.querySelectorAll(".transcript-entry");
   if (entries.length === 0) return;
 
-  // Find the entry whose time range contains the current playback time
+  // Find the entry whose time range contains the current playback time.
+  // Fractional seconds keep karaoke words aligned with the caption timing.
   let activeEntry = null;
   entries.forEach((entry, index) => {
-    const entrySeconds = parseInt(entry.dataset.seconds);
+    const entrySeconds = parseFloat(entry.dataset.seconds);
+    if (!Number.isFinite(entrySeconds)) return;
     const nextEntry = entries[index + 1];
     const nextSeconds = nextEntry
-      ? parseInt(nextEntry.dataset.seconds)
+      ? parseFloat(nextEntry.dataset.seconds)
       : Infinity;
 
     if (currentSeconds >= entrySeconds && currentSeconds < nextSeconds) {
@@ -2338,18 +2771,57 @@ function highlightActiveEntry(currentSeconds) {
 
   if (!activeEntry) return;
 
-  // Skip if this entry is already highlighted (no DOM thrashing)
-  if (activeEntry.classList.contains("active-playback")) return;
+  if (!activeEntry.classList.contains("active-playback")) {
+    // Remove old highlight, add new one.
+    entries.forEach((entry) => {
+      if (entry === activeEntry) return;
+      entry.classList.remove("active-playback");
+      clearKaraokeHighlight(entry);
+    });
+    activeEntry.classList.add("active-playback");
 
-  // Remove old highlight, add new one
-  entries.forEach((e) => e.classList.remove("active-playback"));
-  activeEntry.classList.add("active-playback");
-
-  // Only scroll if auto-scroll is enabled
-  if (autoScrollEnabled) {
-    lastAutoScrollTime = Date.now();
-    activeEntry.scrollIntoView({ behavior: "smooth", block: "center" });
+    // Only scroll if auto-scroll is enabled.
+    if (autoScrollEnabled) {
+      lastAutoScrollTime = Date.now();
+      activeEntry.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
   }
+
+  updateKaraokeHighlight(activeEntry, currentSeconds);
+}
+
+/** Resets word highlighting before an entry leaves the active state. */
+function clearKaraokeHighlight(entry) {
+  if (!entry) return;
+  entry
+    .querySelectorAll(
+      ".karaoke-word.karaoke-sung, .karaoke-word.karaoke-current",
+    )
+    .forEach((word) => {
+      word.classList.remove("karaoke-sung", "karaoke-current");
+    });
+}
+
+/**
+ * Marks the active entry's English words as spoken, current, or upcoming.
+ * Only word spans inside the active row are touched, so the rest of the
+ * transcript keeps its normal styling.
+ */
+function updateKaraokeHighlight(entry, currentSeconds) {
+  if (!entry) return;
+  entry.querySelectorAll(".karaoke-word").forEach((word) => {
+    const start = parseFloat(word.dataset.karaokeStart);
+    const end = parseFloat(word.dataset.karaokeEnd);
+    const spoken = Number.isFinite(end) && currentSeconds >= end;
+    const current =
+      Number.isFinite(start) &&
+      Number.isFinite(end) &&
+      currentSeconds >= start &&
+      currentSeconds < end;
+
+    word.classList.toggle("karaoke-sung", spoken && !current);
+    word.classList.toggle("karaoke-current", current);
+  });
 }
 
 /**
@@ -2517,17 +2989,18 @@ function restorePendingTranscriptViewState(videoId) {
 
 async function loadDisplayLanguageMode(videoId) {
   if (!videoId) {
-    setTranscriptModeButtons("original");
-    return "original";
+    currentTranscriptMode = DEFAULT_TRANSCRIPT_MODE;
+    setTranscriptModeButtons(currentTranscriptMode);
+    return currentTranscriptMode;
   }
   try {
     const stored = await chrome.storage.local.get(DISPLAY_LANGUAGE_MODE_KEY);
     const mode = stored?.[DISPLAY_LANGUAGE_MODE_KEY]?.[videoId]?.mode;
     currentTranscriptMode = DISPLAY_LANGUAGE_MODES.has(mode)
       ? mode
-      : "original";
+      : DEFAULT_TRANSCRIPT_MODE;
   } catch (error) {
-    currentTranscriptMode = "original";
+    currentTranscriptMode = DEFAULT_TRANSCRIPT_MODE;
   }
   setTranscriptModeButtons(currentTranscriptMode);
   return currentTranscriptMode;
@@ -2554,6 +3027,85 @@ function getActiveTranscriptSegments() {
 
 function transcriptTranslationCacheKey(segment) {
   return `${currentVideoId}:zh:semantic:${segment.id}`;
+}
+
+function normalizeExplainVocabularyList(value) {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set();
+  const items = [];
+  for (const item of value) {
+    if (items.length >= 4) break;
+    const term = typeof item?.term === "string" ? item.term.trim() : "";
+    const english =
+      typeof item?.english === "string" ? item.english.trim() : "";
+    const chinese =
+      typeof item?.chinese === "string" ? item.chinese.trim() : "";
+    if (!term || !english || !chinese) continue;
+    const key = term.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    items.push({ term, english, chinese });
+  }
+  return items;
+}
+
+function normalizeGrammarList(value) {
+  if (!Array.isArray(value)) return [];
+  const items = [];
+  for (const item of value) {
+    if (items.length >= 2) break;
+    const point = typeof item?.point === "string" ? item.point.trim() : "";
+    const explanation =
+      typeof item?.explanation === "string" ? item.explanation.trim() : "";
+    if (!point || !explanation) continue;
+    items.push({ point, explanation });
+  }
+  return items;
+}
+
+/**
+ * Normalizes a stored transcript translation. Older cache entries held a plain
+ * Chinese string; they are upgraded to the structured shape. Older entries may
+ * also carry inline vocabulary and grammar, which are ignored now that those
+ * notes are requested only on demand.
+ */
+function normalizeTranscriptCacheEntry(value) {
+  if (typeof value === "string") {
+    return { source: "", translation: value };
+  }
+  if (!value || typeof value !== "object") {
+    return { source: "", translation: "" };
+  }
+  return {
+    source: typeof value.source === "string" ? value.source : "",
+    translation: typeof value.translation === "string" ? value.translation : "",
+  };
+}
+
+function getTranscriptCacheEntry(segment) {
+  if (!segment) return normalizeTranscriptCacheEntry(null);
+  return normalizeTranscriptCacheEntry(
+    transcriptParagraphCache.get(transcriptTranslationCacheKey(segment)),
+  );
+}
+
+function setTranscriptCacheEntry(segment, entry) {
+  transcriptParagraphCache.set(
+    transcriptTranslationCacheKey(segment),
+    normalizeTranscriptCacheEntry(entry),
+  );
+}
+
+function hasCachedTranslation(segment) {
+  return Boolean(getTranscriptCacheEntry(segment).translation);
+}
+
+function getCachedSource(segment) {
+  return getTranscriptCacheEntry(segment).source;
+}
+
+function transcriptSourceForDisplay(segment) {
+  return getCachedSource(segment) || segment.text;
 }
 
 function setTranscriptModeButtons(mode) {
@@ -2602,8 +3154,13 @@ async function handleDisplayLanguageModeChange(mode) {
   }
 }
 
-function renderTranscriptSegmentContent(segment, mode, translated, error) {
-  const original = renderSubtitleInlineMarkup(segment.text);
+function renderTranscriptSegmentContent(segment, mode, cached, error) {
+  const entry = normalizeTranscriptCacheEntry(cached);
+  const original = renderOriginalTranscriptText(
+    entry.source || segment.text,
+    segment,
+  );
+  const translated = entry.translation;
   let translationHtml = "";
   if (translated) {
     translationHtml = renderSubtitleInlineMarkup(translated);
@@ -2631,10 +3188,9 @@ function renderTranscriptModeRows(segments, mode) {
   const rows = [];
   segments.forEach((segment, index) => {
     const div = document.createElement("div");
-    const cached = transcriptParagraphCache.get(
-      transcriptTranslationCacheKey(segment),
-    );
-    div.className = `transcript-entry ${cached ? "translated" : "translating"}`;
+    const entry = getTranscriptCacheEntry(segment);
+    const translated = Boolean(entry.translation);
+    div.className = `transcript-entry ${translated ? "translated" : "translating"}`;
     div.dataset.seconds = segment.start;
     div.dataset.segmentId = segment.id;
     div.dataset.segmentIndex = index;
@@ -2644,7 +3200,7 @@ function renderTranscriptModeRows(segments, mode) {
     const timestamp = `${minutes}:${String(seconds).padStart(2, "0")}`;
     div.innerHTML = `
       <span class="transcript-time">${timestamp}</span>
-      ${renderTranscriptSegmentContent(segment, mode, cached, "")}
+      ${renderTranscriptSegmentContent(segment, mode, entry, "")}
     `;
     div.addEventListener("click", (event) =>
       seekFromTranscriptEntryClick(event, segment.start),
@@ -2665,23 +3221,27 @@ function renderTranscriptModeRows(segments, mode) {
  * missing IDs remain explicit errors, never positional guesses.
  */
 function alignTranslatedSegmentBatch(sourceSegments, responseSegments) {
-  const translatedById = new Map();
+  const byId = new Map();
   if (Array.isArray(responseSegments)) {
     responseSegments.forEach((item) => {
-      if (!item || typeof item.id !== "string" || typeof item.text !== "string")
-        return;
-      const text = item.text.trim();
-      if (text && !translatedById.has(item.id)) {
-        translatedById.set(item.id, text);
-      }
+      if (!item || typeof item.id !== "string" || byId.has(item.id)) return;
+      byId.set(item.id, {
+        text: typeof item.text === "string" ? item.text.trim() : "",
+        source: typeof item.source === "string" ? item.source.trim() : "",
+      });
     });
   }
 
-  return sourceSegments.map((segment) => ({
-    id: segment.id,
-    text: translatedById.get(segment.id) || "",
-    error: translatedById.has(segment.id) ? "" : "Translation unavailable.",
-  }));
+  return sourceSegments.map((segment) => {
+    const item = byId.get(segment.id);
+    const text = item?.text || "";
+    return {
+      id: segment.id,
+      text,
+      source: item?.source || "",
+      error: text ? "" : "Translation unavailable.",
+    };
+  });
 }
 
 function updateTranslatedRow(segment, index, alignedItem, generation) {
@@ -2691,11 +3251,12 @@ function updateTranslatedRow(segment, index, alignedItem, generation) {
   );
   if (!row) return;
 
-  if (alignedItem.text) {
-    transcriptParagraphCache.set(
-      transcriptTranslationCacheKey(segment),
-      alignedItem.text,
-    );
+  const entry = {
+    source: alignedItem.source || "",
+    translation: alignedItem.text || "",
+  };
+  if (entry.translation || entry.source) {
+    setTranscriptCacheEntry(segment, entry);
   }
 
   const copy = row.querySelector(".transcript-copy");
@@ -2703,13 +3264,13 @@ function updateTranslatedRow(segment, index, alignedItem, generation) {
     copy.outerHTML = renderTranscriptSegmentContent(
       segment,
       currentTranscriptMode,
-      alignedItem.text,
+      entry,
       alignedItem.error,
     );
   }
-  row.classList.toggle("translated", !!alignedItem.text);
+  row.classList.toggle("translated", Boolean(entry.translation));
   row.classList.toggle("translating", false);
-  row.classList.toggle("translation-failed", !alignedItem.text);
+  row.classList.toggle("translation-failed", !entry.translation);
 
   const retry = row.querySelector(".translation-retry-btn");
   if (retry) {
@@ -2845,9 +3406,7 @@ async function translateTranscript() {
 
   const enqueue = (index, force = false) => {
     if (!Number.isInteger(index) || !segments[index]) return;
-    const cached = transcriptParagraphCache.has(
-      transcriptTranslationCacheKey(segments[index]),
-    );
+    const cached = hasCachedTranslation(segments[index]);
     if ((!force && cached) || queued.has(index)) return;
     queue.push(index);
     queued.add(index);
@@ -2904,4 +3463,9 @@ globalThis.__YTD_TRANSCRIPT_TESTING__ = {
   getNavigationUrl,
   renderSubtitleInlineMarkup,
   renderTranscriptSegmentContent,
+  renderExplanationContent,
+  normalizeTranscriptCacheEntry,
+  transcriptSourceForDisplay,
+  buildWordTimings,
+  renderKaraokeInlineMarkup,
 };

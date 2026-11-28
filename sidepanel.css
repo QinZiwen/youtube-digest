@@ -1,12 +1,12 @@
 /*
- * SIDE PANEL STYLES — "Calm Terracotta" (Light Mode)
+ * SIDE PANEL STYLES — "Calm Green" (Light Mode)
  *
  * Design philosophy:
  * - Warm, editorial, unhurried. The opposite of shouty.
  * - Soft cream paper background; white cards float on it with gentle shadows.
  * - Rounded corners everywhere (no sharp brutalist edges).
- * - Terracotta is the single warm accent, used sparingly; sage is a quiet
- *   secondary. Red is gone.
+ * - Green is the single accent, used sparingly; sage is a quiet secondary.
+ *   Red is gone.
  * - Fully sans-serif, using system fonts so the extension makes no font
  *   requests to third parties.
  */
@@ -26,9 +26,9 @@
   --text-muted: #a39a8d;
 
   /* Accents */
-  --accent: #c8674f; /* terracotta */
-  --accent-hover: #b25742;
-  --accent-dim: rgba(200, 103, 79, 0.1);
+  --accent: #389500; /* rgb(56, 149, 0) */
+  --accent-hover: #2f7d00;
+  --accent-dim: rgba(56, 149, 0, 0.1);
   --sage: #7c8b6f; /* quiet secondary */
   --sage-dim: rgba(124, 139, 111, 0.14);
   --success: #7c8b6f;
@@ -155,7 +155,7 @@ body {
 /* ============================================================
    TAB NAVIGATION — pill tabs on the white header.
    No background "track": the header is white and the content below is cream,
-   so the only thing in this strip is the muted labels + one terracotta pill.
+   so the only thing in this strip is the muted labels + one green pill.
    That keeps the menu visually separate from the content area below it.
    ============================================================ */
 .tabs {
@@ -191,11 +191,11 @@ body {
   background: var(--surface-raised);
 }
 
-/* Active pill — terracotta fill on the white header */
+/* Active pill — green fill on the white header */
 .tab.active {
   color: #fff;
   background: var(--accent);
-  box-shadow: 0 2px 8px rgba(200, 103, 79, 0.3);
+  box-shadow: 0 2px 8px rgba(56, 149, 0, 0.3);
 }
 
 .tab.active:hover {
@@ -762,6 +762,10 @@ body {
   flex: 1;
 }
 
+.transcript-copy .transcript-text {
+  display: block;
+}
+
 .transcript-original,
 .transcript-translation {
   display: block;
@@ -888,6 +892,27 @@ body {
   font-weight: 600;
 }
 
+/* Karaoke word sync for the English original text only. */
+.transcript-entry.active-playback .karaoke-word {
+  color: var(--text-secondary);
+  transition: color 120ms linear;
+}
+
+.transcript-entry.active-playback .karaoke-word.karaoke-sung {
+  color: var(--text);
+}
+
+.transcript-entry.active-playback .karaoke-word.karaoke-current {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .transcript-entry.active-playback .karaoke-word {
+    transition: none;
+  }
+}
+
 /* Follow playback button — floating pill */
 .follow-playback-btn {
   position: fixed;
@@ -906,7 +931,7 @@ body {
   letter-spacing: 0.3px;
   cursor: pointer;
   transition: all 0.18s ease;
-  box-shadow: 0 6px 18px rgba(200, 103, 79, 0.4);
+  box-shadow: 0 6px 18px rgba(56, 149, 0, 0.4);
 }
 
 .follow-playback-btn:hover {
@@ -1029,7 +1054,7 @@ body {
   cursor: pointer;
   transition: all 0.18s ease;
   margin-top: 8px;
-  box-shadow: 0 4px 14px rgba(200, 103, 79, 0.3);
+  box-shadow: 0 4px 14px rgba(56, 149, 0, 0.3);
 }
 
 .error-btn:hover {
@@ -1051,13 +1076,13 @@ body {
   padding: 40px 24px;
 }
 
-/* A soft terracotta tile with a CSS play mark, matching the brand. */
+/* A soft green tile with a CSS play mark, matching the brand. */
 .welcome-icon {
   width: 84px;
   height: 84px;
   border-radius: var(--r-xl);
-  background: linear-gradient(145deg, #d2735a, #bd5740);
-  box-shadow: 0 12px 30px rgba(200, 103, 79, 0.35);
+  background: linear-gradient(145deg, #4fb000, #2f7d00);
+  box-shadow: 0 12px 30px rgba(56, 149, 0, 0.35);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1217,6 +1242,59 @@ body {
   color: var(--text-muted);
 }
 
+/* Custom right-click menu for transcript rows. Chrome's page menu is
+   suppressed over the transcript, so this replaces it with the panel's
+   own actions. */
+.transcript-context-menu {
+  position: fixed;
+  z-index: 1000;
+  min-width: 132px;
+  padding: 5px;
+  border: 1px solid var(--border-heavy);
+  border-radius: 11px;
+  background: var(--surface);
+  box-shadow: 0 8px 24px rgba(50, 42, 32, 0.16);
+  animation: fadeIn 0.12s ease;
+}
+
+.transcript-context-menu-item {
+  display: block;
+  width: 100%;
+  padding: 7px 11px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-body);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background 0.14s ease,
+    color 0.14s ease;
+}
+
+.transcript-context-menu-item:hover:not(:disabled),
+.transcript-context-menu-item:focus-visible {
+  background: var(--surface-raised);
+  color: var(--accent-hover);
+}
+
+.transcript-context-menu-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.transcript-context-menu-item + .transcript-context-menu-item {
+  border-top: 1px solid var(--border);
+}
+
+.transcript-context-menu-item:disabled {
+  cursor: default;
+  color: var(--text-muted);
+}
+
 .explain-modal-overlay {
   position: fixed;
   inset: 0;
@@ -1324,6 +1402,68 @@ body {
   background: var(--accent-dim);
 }
 
+.explain-translation {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--border);
+  font-family: var(--font-reading);
+  font-size: 13.5px;
+  line-height: 1.7;
+  color: var(--text-secondary);
+}
+
+.explain-notes-group {
+  margin-top: 20px;
+}
+
+.explain-notes-label {
+  margin-bottom: 8px;
+  font: 600 10px/1.5 var(--font-body);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.explain-notes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.explain-notes-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface-raised);
+}
+
+.explain-notes-term {
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.explain-notes-english {
+  font-family: var(--font-body);
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.explain-notes-chinese {
+  font-family: var(--font-reading);
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
 /* ============================================================
    NOTES TAB
    ============================================================ */
@@ -1358,7 +1498,7 @@ body {
 .notes-filter .enhance-btn.active {
   background: var(--accent);
   color: white;
-  box-shadow: 0 2px 6px rgba(200, 103, 79, 0.3);
+  box-shadow: 0 2px 6px rgba(56, 149, 0, 0.3);
 }
 
 .notes-filter .enhance-btn.active:hover:not(:disabled) {

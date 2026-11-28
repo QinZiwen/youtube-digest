@@ -249,15 +249,25 @@ test("the header exposes one universal language control for all result tabs", ()
   assert.match(js, /translateNotesContent/);
   assert.doesNotMatch(js, /English \+ Chinese/);
   assert.doesNotMatch(`${html}\n${js}`, /From video subtitles/);
+  assert.match(
+    html,
+    /class="transcript-mode-btn active"[\s\S]*?data-transcript-mode="bilingual"[\s\S]*?aria-pressed="true"/,
+  );
+  assert.doesNotMatch(
+    html,
+    /class="transcript-mode-btn active"[\s\S]*?data-transcript-mode="original"/,
+  );
+  assert.doesNotMatch(js, /let currentTranscriptMode = "original"/);
 });
 
-test("new videos default to Original while returning videos restore their choice", async () => {
+test("new videos default to Bilingual while returning videos restore their choice", async () => {
   const { loadDisplayLanguageMode, saveDisplayLanguageMode } =
     loadSidepanelHelpers();
 
-  await saveDisplayLanguageMode("video-a", "bilingual");
-  assert.equal(await loadDisplayLanguageMode("video-a"), "bilingual");
-  assert.equal(await loadDisplayLanguageMode("unseen-video"), "original");
+  await saveDisplayLanguageMode("video-a", "original");
+  assert.equal(await loadDisplayLanguageMode("video-a"), "original");
+  assert.equal(await loadDisplayLanguageMode("unseen-video"), "bilingual");
+  assert.equal(await loadDisplayLanguageMode(null), "bilingual");
 });
 
 test("Overview shares the Transcript batch generation and retries when opened", () => {
@@ -405,6 +415,171 @@ test("structured translation batches align by stable ID and expose missing fallb
   assert.equal(aligned[0].text, "");
   assert.match(aligned[0].error, /unavailable/i);
   assert.equal(aligned[1].text, "\u7b2c\u4e8c\u4e2a\u5b8c\u6574\u53e5\u5b50\u3002");
+});
+
+test("transcript batches carry punctuated source without learning notes", () => {
+  const background = loadBackgroundHelpers();
+  const source = [
+    { id: "segment-0-0", text: "so today we are going to talk about caching" },
+  ];
+  const normalized = background.normalizeTranslatedSegmentBatch(
+    {
+      segments: [
+        {
+          id: "segment-0-0",
+          source: "So today we are going to talk about caching.",
+          text: "\u4eca\u5929\u6211\u4eec\u6765\u8bb2\u8bb2\u7f13\u5b58\u3002",
+          vocabulary: [{ term: "caching", meaning: "\u7f13\u5b58" }],
+          grammar: [
+            { point: "be going to", explanation: "\u8868\u793a\u5c06\u6765\u7684\u8ba1\u5212\u3002" },
+          ],
+        },
+      ],
+    },
+    source,
+    { includeSource: true },
+  );
+  const item = normalized.segments[0];
+  assert.equal(item.source, "So today we are going to talk about caching.");
+  assert.equal(item.text, "\u4eca\u5929\u6211\u4eec\u6765\u8bb2\u8bb2\u7f13\u5b58\u3002");
+  assert.equal(Object.hasOwn(item, "vocabulary"), false);
+  assert.equal(Object.hasOwn(item, "grammar"), false);
+});
+
+test("a punctuated source that rewrites words is rejected", () => {
+  const background = loadBackgroundHelpers();
+  const normalized = background.normalizeTranslatedSegmentBatch(
+    {
+      segments: [
+        {
+          id: "s1",
+          source: "I am going to build a small demo today.",
+          text: "\u6211\u4eca\u5929\u8981\u505a\u4e00\u4e2a\u6f14\u793a\u3002",
+        },
+      ],
+    },
+    [{ id: "s1", text: "im gonna build a small demo today" }],
+    { includeSource: true },
+  );
+  assert.equal(normalized.segments[0].source, "");
+  assert.equal(normalized.segments[0].text, "\u6211\u4eca\u5929\u8981\u505a\u4e00\u4e2a\u6f14\u793a\u3002");
+});
+
+test("interface normalization keeps the minimal id and text shape", () => {
+  const background = loadBackgroundHelpers();
+  const normalized = background.normalizeTranslatedSegmentBatch(
+    {
+      segments: [
+        {
+          id: "note-1",
+          text: "\u4fdd\u5b58\u7684\u7b14\u8bb0\u3002",
+          source: "Saved note.",
+          vocabulary: [{ term: "note", meaning: "\u7b14\u8bb0" }],
+        },
+      ],
+    },
+    [{ id: "note-1", text: "Saved note." }],
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(normalized.segments[0])), {
+    id: "note-1",
+    text: "\u4fdd\u5b58\u7684\u7b14\u8bb0\u3002",
+    error: "",
+  });
+});
+
+test("alignment passes through source and tolerates the old shape", () => {
+  const { alignTranslatedSegmentBatch } = loadSidepanelHelpers();
+  const aligned = alignTranslatedSegmentBatch(
+    [{ id: "s1" }, { id: "s2" }],
+    [
+      {
+        id: "s1",
+        text: "\u8bd1\u6587\u3002",
+        source: "Source.",
+        vocabulary: [{ term: "a", meaning: "\u7532" }],
+        grammar: [],
+      },
+    ],
+  );
+  assert.equal(aligned[0].source, "Source.");
+  assert.equal(Object.hasOwn(aligned[0], "vocabulary"), false);
+  assert.equal(Object.hasOwn(aligned[0], "grammar"), false);
+  assert.equal(aligned[1].source, "");
+  assert.match(aligned[1].error, /unavailable/i);
+});
+
+test("bilingual rows render only the translation, not inline notes", () => {
+  const { renderTranscriptSegmentContent } = loadSidepanelHelpers();
+  const html = renderTranscriptSegmentContent(
+    { id: "s1", text: "raw source" },
+    "bilingual",
+    {
+      source: "Raw source.",
+      translation: "\u539f\u59cb\u6587\u672c\u3002",
+      vocabulary: [{ term: "raw", meaning: "\u539f\u59cb\u7684" }],
+      grammar: [{ point: "noun phrase", explanation: "\u540d\u8bcd\u77ed\u8bed\u4f5c\u4e3b\u8bed\u3002" }],
+    },
+    "",
+  );
+  assert.doesNotMatch(html, /transcript-language-notes/);
+  assert.doesNotMatch(html, /raw<\/span>/);
+  assert.doesNotMatch(html, /noun phrase/);
+  assert.match(html, /Raw source\./);
+  assert.match(html, /\u539f\u59cb\u6587\u672c/);
+});
+
+test("Explain renders English, Chinese, vocabulary, and grammar together", () => {
+  const { renderExplanationContent } = loadSidepanelHelpers();
+  const html = renderExplanationContent({
+    explanation: "Caching stores data for reuse.",
+    translation: "\u7f13\u5b58\u4f1a\u4fdd\u5b58\u6570\u636e\u4ee5\u4fbf\u590d\u7528\u3002",
+    vocabulary: [
+      {
+        term: "caching",
+        english: "storing data for reuse",
+        chinese: "\u7f13\u5b58",
+      },
+    ],
+    grammar: [
+      {
+        point: "be going to",
+        explanation: "\u8868\u793a\u5c06\u6765\u7684\u8ba1\u5212\u3002",
+      },
+    ],
+  });
+  assert.match(html, /class="explain-text">Caching stores data for reuse\./);
+  assert.match(
+    html,
+    /class="explain-translation">\u7f13\u5b58\u4f1a\u4fdd\u5b58\u6570\u636e\u4ee5\u4fbf\u590d\u7528\u3002/,
+  );
+  assert.match(html, /explain-notes-label">Vocabulary</);
+  assert.match(html, /explain-notes-term">caching</);
+  assert.match(html, /explain-notes-english">storing data for reuse</);
+  assert.match(html, /explain-notes-chinese">\u7f13\u5b58</);
+  assert.match(html, /explain-notes-label">Grammar</);
+  assert.match(html, /explain-notes-term">be going to</);
+  assert.doesNotMatch(
+    renderExplanationContent({
+      explanation: "Short.",
+      translation: "",
+      vocabulary: [],
+      grammar: [],
+    }),
+    /explain-notes-group/,
+  );
+});
+
+test("legacy string caches upgrade and punctuated source takes precedence", () => {
+  const { normalizeTranscriptCacheEntry, transcriptSourceForDisplay } =
+    loadSidepanelHelpers();
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(normalizeTranscriptCacheEntry("\u65e7\u8bd1\u6587\u3002"))),
+    { source: "", translation: "\u65e7\u8bd1\u6587\u3002" },
+  );
+  assert.equal(
+    transcriptSourceForDisplay({ text: "so we begin" }),
+    "so we begin",
+  );
 });
 
 test("translated-only omits English while bilingual renders aligned English and Chinese", () => {
@@ -678,7 +853,17 @@ test("DeepSeek retries one empty transcript JSON response without response_forma
   assert.equal(requests.length, 2);
   assert.deepEqual(requests[0].response_format, { type: "json_object" });
   assert.equal(Object.hasOwn(requests[1], "response_format"), false);
-  assert.equal(requests[0].max_tokens, 1536);
+  assert.equal(requests[0].max_tokens, 3072);
+  assert.equal(requests[1].max_tokens, 3072);
+  assert.equal(result.translatedContent.segments[0].source, "");
+  assert.equal(
+    Object.hasOwn(result.translatedContent.segments[0], "vocabulary"),
+    false,
+  );
+  assert.equal(
+    Object.hasOwn(result.translatedContent.segments[0], "grammar"),
+    false,
+  );
 });
 
 test("interface batches use the dedicated Overview and Notes translation prompt", async () => {
@@ -711,6 +896,15 @@ test("interface batches use the dedicated Overview and Notes translation prompt"
 
   assert.equal(result.success, true);
   assert.equal(result.translatedContent.segments[0].text, "\u4e2d\u6587\u7b14\u8bb0\u3002");
+  assert.equal(requests[0].max_tokens, 1536);
+  assert.equal(
+    Object.hasOwn(result.translatedContent.segments[0], "source"),
+    false,
+  );
+  assert.equal(
+    Object.hasOwn(result.translatedContent.segments[0], "vocabulary"),
+    false,
+  );
   assert.match(
     requests[0].messages[0].content,
     /chapter titles, summaries, quotes, and saved notes/,
@@ -780,4 +974,67 @@ test("Chinese prompt preserves natural bilingual-learning style rules", () => {
   assert.match(prompt, /Use 你, never 您/);
   assert.match(prompt, /spaces between Chinese and adjacent English words or digits/);
   assert.match(prompt, /source-language `text`/);
+  assert.match(prompt, /restored with correct punctuation/);
+  assert.match(prompt, /"source"/);
+  assert.doesNotMatch(prompt, /"vocabulary"/);
+  assert.doesNotMatch(prompt, /"grammar"/);
+  assert.match(prompt, /The text comes from raw/);
+});
+
+test("Explain returns English, Chinese, vocabulary, and grammar in one request", async () => {
+  const prompt = read("prompts/explain.md");
+  assert.match(prompt, /"explanation"/);
+  assert.match(prompt, /"translation"/);
+  assert.match(prompt, /"vocabulary"/);
+  assert.match(prompt, /"grammar"/);
+  assert.match(prompt, /"english"/);
+  assert.match(prompt, /"chinese"/);
+  assert.match(prompt, /appear verbatim in the selected text/);
+
+  const requests = [];
+  const helpers = loadBackgroundHelpers({
+    fetchImpl: async (url, options) => {
+      if (url.startsWith("chrome-extension://")) {
+        return { ok: true, text: async () => read("prompts/explain.md") };
+      }
+      requests.push(JSON.parse(options.body));
+      return {
+        ok: true,
+        json: async () => ({
+          choices: [{
+            message: {
+              content:
+                '{"explanation":"Caching stores data for reuse.","translation":"缓存会保存数据以便复用。","vocabulary":[{"term":"caching","english":"storing data for reuse","chinese":"缓存"}],"grammar":[{"point":"be going to","explanation":"表示将来的计划。"}]}',
+            },
+          }],
+        }),
+      };
+    },
+  });
+
+  const result = await helpers.handleExplainSelection(
+    "We are going to talk about caching.",
+    "So today we are going to talk about caching.",
+    "Video",
+  );
+
+  assert.equal(result.success, true);
+  assert.equal(result.explanation, "Caching stores data for reuse.");
+  assert.equal(result.translation, "缓存会保存数据以便复用。");
+  assert.deepEqual(JSON.parse(JSON.stringify(result.vocabulary)), [
+    {
+      term: "caching",
+      english: "storing data for reuse",
+      chinese: "缓存",
+    },
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.grammar)), [
+    { point: "be going to", explanation: "表示将来的计划。" },
+  ]);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].response_format.type, "json_object");
+  assert.match(
+    requests[0].messages[1].content,
+    /We are going to talk about caching/,
+  );
 });

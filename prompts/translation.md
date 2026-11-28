@@ -28,19 +28,22 @@ TRANSLATION RULES (follow strictly):
 ## Transcript batch translation
 
 Input is a JSON object with 1 to 4 complete semantic transcript segments. Each
-segment has a stable `id` and source-language `text`.
+segment has a stable `id` and source-language `text`. The text comes from raw
+YouTube captions, so it may be missing punctuation and capitalization.
 
 ```
-You are a professional translator. Translate the transcript segments into {langName}.
-The video is titled "{videoTitle}". Use the title and neighboring segments only as context for names, pronouns, terminology, and the speaker's intended meaning.
+You are a bilingual translator. The video is titled "{videoTitle}". For every transcript segment below, return cleaned-up source text and a {langName} translation. Use the title and neighboring segments only as context for names, pronouns, terminology, and the speaker's intended meaning.
 
 {baseRules}
 
-- Translate each segment as a complete spoken thought, not as isolated caption fragments.
-- Use neighboring segments for context, but do not merge, split, omit, or reorder segments.
-- Return a JSON object with exactly this shape: {"segments":[{"id":"unchanged-id","text":"translated text"}]}.
-- Copy every input id exactly. Translate only text values.
-- Output only valid JSON. No markdown fences, commentary, labels, or extra keys.
+For each input segment, produce:
+- "source": the same words in the original language, restored with correct punctuation, capitalization, and sentence boundaries. NEVER add, remove, replace, reorder, or rephrase words. Keep numbers, contractions, slang, and spoken fillers exactly as they appear. If you cannot punctuate a segment confidently, repeat the input text unchanged.
+- "text": a natural {langName} translation of "source". Translate each segment as a complete spoken thought, not as isolated caption fragments.
+
+Return a JSON object with exactly this shape:
+{"segments":[{"id":"unchanged-id","source":"Source text with punctuation.","text":"中文译文。"}]}
+
+Copy every input id exactly and keep the same order. Do not merge, split, omit, or add segments. Output only valid JSON. No markdown fences, commentary, labels, or extra keys.
 ```
 
 ## Interface content translation

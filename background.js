@@ -729,16 +729,18 @@ async function handleFetchTranscript(videoId) {
           const cleanText = chunk.text.replace(/>> ?/g, "").trim();
           if (!cleanText) continue; // Skip if nothing left after cleanup
 
-          // offset is in milliseconds, convert to seconds
-          const startSeconds = Math.floor((chunk.offset || 0) / 1000);
-          const minutes = Math.floor(startSeconds / 60);
-          const seconds = startSeconds % 60;
+          // Keep fractional seconds so word-level karaoke sync can use
+          // sub-second caption timing. Display timestamps stay whole seconds.
+          const startSeconds = Math.max(0, (Number(chunk.offset) || 0) / 1000);
+          const roundedSeconds = Math.floor(startSeconds);
+          const minutes = Math.floor(roundedSeconds / 60);
+          const seconds = roundedSeconds % 60;
           const timestamp = `${minutes}:${String(seconds).padStart(2, "0")}`;
 
           transcript.push({
             text: cleanText,
             start: startSeconds,
-            duration: Math.floor((chunk.duration || 0) / 1000),
+            duration: Math.max(0, (Number(chunk.duration) || 0) / 1000),
             language: chunk.lang || data.lang || null,
           });
 
@@ -817,15 +819,17 @@ async function pollTranscriptJob(jobId, supadataApiKey) {
             const cleanText = chunk.text.replace(/>> ?/g, "").trim();
             if (!cleanText) continue;
 
-            const startSeconds = Math.floor((chunk.offset || 0) / 1000);
-            const minutes = Math.floor(startSeconds / 60);
-            const seconds = startSeconds % 60;
+            // Keep fractional seconds for word-level karaoke sync.
+            const startSeconds = Math.max(0, (Number(chunk.offset) || 0) / 1000);
+            const roundedSeconds = Math.floor(startSeconds);
+            const minutes = Math.floor(roundedSeconds / 60);
+            const seconds = roundedSeconds % 60;
             const timestamp = `${minutes}:${String(seconds).padStart(2, "0")}`;
 
             transcript.push({
               text: cleanText,
               start: startSeconds,
-              duration: Math.floor((chunk.duration || 0) / 1000),
+              duration: Math.max(0, (Number(chunk.duration) || 0) / 1000),
               language: chunk.lang || data.lang || null,
             });
             transcriptTextPlain += cleanText + " ";
@@ -1442,12 +1446,25 @@ async function handleDeleteNote(noteId) {
   }
 }
 
+/**
+ * Explains selected transcript text and returns the key vocabulary and grammar
+ * notes in the same request. Translation never requests notes, so this remains
+ * an on-demand action.
+ */
 async function handleExplainSelection(
   selectedText,
   transcriptContext,
   videoTitle,
 ) {
   try {
+    const text = typeof selectedText === "string" ? selectedText.trim() : "";
+    if (!text) {
+      return { success: false, error: "No selected text" };
+    }
+    if (text.length > 4000) {
+      return { success: false, error: "Selected text is too long" };
+    }
+
     const settings = await getSettings();
     if (!settings.aiApiKey) {
       return {
@@ -1459,8 +1476,11 @@ async function handleExplainSelection(
 
     const variables = {
       videoTitle: videoTitle || "Unknown",
-      selectedText,
-      transcriptContext: transcriptContext || "None",
+      selectedText: text,
+      transcriptContext:
+        typeof transcriptContext === "string" && transcriptContext.trim()
+          ? transcriptContext
+          : "None",
     };
     const systemPrompt = await loadPromptSection(
       "explain.md",
@@ -1473,18 +1493,45 @@ async function handleExplainSelection(
       variables,
     );
 
-    debugLog("[YouTube Digest] Requesting selection explanation");
-    const { text: explanation } = await requestAiCompletion({
-      maxTokens: 1024,
+    const requestOptions = {
+      temperature: 0.2,
+      maxTokens: 1200,
+      responseFormat: { type: "json_object" },
       messages: [
         { role: "system", content: systemPrompt },
         { role: "user", content: userPrompt },
       ],
-    });
+    };
+
+    debugLog("[YouTube Digest] Requesting bilingual selection explanation");
+    let response;
+    try {
+      response = await requestAiCompletion(requestOptions);
+    } catch (error) {
+      // JSON mode can rarely return an empty content string; retry once.
+      if (error.code !== "EMPTY_AI_RESPONSE") throw error;
+      response = await requestAiCompletion({
+        ...requestOptions,
+        responseFormat: undefined,
+      });
+    }
+
+    const parsed = parseLooseJson(response.text);
+    const explanation =
+      typeof parsed?.explanation === "string" ? parsed.explanation.trim() : "";
+    if (!explanation) {
+      return { success: false, error: "Explain returned no explanation" };
+    }
 
     return {
       success: true,
-      explanation: explanation.trim(),
+      explanation,
+      translation:
+        typeof parsed?.translation === "string"
+          ? parsed.translation.trim()
+          : "",
+      vocabulary: normalizeExplainVocabulary(parsed?.vocabulary),
+      grammar: normalizeGrammarItems(parsed?.grammar),
     };
   } catch (error) {
     console.error("Explain selection error:", error);
@@ -1556,38 +1603,137 @@ function looksLikeChineseTranslation(text, sourceText) {
 }
 
 /**
+ * Reduces text to letters and digits so punctuation-only edits compare equal.
+ * A "punctuated" source must match the original after this normalization;
+ * anything else means the model rewrote the words and must be rejected.
+ */
+function sourceContentSignature(text) {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+function sanitizePunctuatedSource(candidateSource, originalText) {
+  const source =
+    typeof candidateSource === "string" ? candidateSource.trim() : "";
+  if (!source) return "";
+  if (source.length > Math.max(4000, originalText.length * 2)) return "";
+  const originalSignature = sourceContentSignature(originalText);
+  if (!originalSignature) return "";
+  if (sourceContentSignature(source) !== originalSignature) return "";
+  // Store nothing when the model left the text unchanged.
+  return source === originalText ? "" : source;
+}
+
+function normalizeExplainVocabulary(value) {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set();
+  const items = [];
+  for (const item of value) {
+    if (items.length >= 4) break;
+    const term = typeof item?.term === "string" ? item.term.trim() : "";
+    const english =
+      typeof item?.english === "string" ? item.english.trim() : "";
+    const chinese =
+      typeof item?.chinese === "string" ? item.chinese.trim() : "";
+    if (
+      !term ||
+      !english ||
+      !chinese ||
+      term.length > 64 ||
+      english.length > 200 ||
+      chinese.length > 200
+    ) {
+      continue;
+    }
+    const key = term.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    items.push({ term, english, chinese });
+  }
+  return items;
+}
+
+function normalizeGrammarItems(value) {
+  if (!Array.isArray(value)) return [];
+  const items = [];
+  for (const item of value) {
+    if (items.length >= 2) break;
+    const point = typeof item?.point === "string" ? item.point.trim() : "";
+    const explanation =
+      typeof item?.explanation === "string" ? item.explanation.trim() : "";
+    if (
+      !point ||
+      !explanation ||
+      point.length > 120 ||
+      explanation.length > 300
+    ) {
+      continue;
+    }
+    items.push({ point, explanation });
+  }
+  return items;
+}
+
+/**
  * Aligns untrusted model output by exact stable ID. Missing, duplicated,
  * unknown, empty, or clearly non-Chinese values become explicit row errors.
+ * Transcript batches additionally carry the punctuated source; grammar and
+ * vocabulary are requested separately, only when the learner asks for them.
  */
-function normalizeTranslatedSegmentBatch(parsed, sourceSegments) {
+function normalizeTranslatedSegmentBatch(
+  parsed,
+  sourceSegments,
+  { includeSource = false } = {},
+) {
   const candidates = Array.isArray(parsed?.segments) ? parsed.segments : [];
   const sourceById = new Map(sourceSegments.map((segment) => [segment.id, segment]));
-  const translatedById = new Map();
+  const seenIds = new Set();
+  const byId = new Map();
 
   candidates.forEach((candidate) => {
     if (
       typeof candidate?.id !== "string" ||
-      typeof candidate?.text !== "string" ||
       !sourceById.has(candidate.id) ||
-      translatedById.has(candidate.id)
+      seenIds.has(candidate.id)
     ) {
       return;
     }
-    const text = candidate.text.trim();
+    seenIds.add(candidate.id);
     const source = sourceById.get(candidate.id);
-    if (text && looksLikeChineseTranslation(text, source.text)) {
-      translatedById.set(candidate.id, text);
+    const text =
+      typeof candidate.text === "string" ? candidate.text.trim() : "";
+    const validTranslation = text && looksLikeChineseTranslation(text, source.text);
+    const entry = {
+      text: validTranslation ? text : "",
+      error: validTranslation
+        ? ""
+        : "Missing or invalid Chinese translation",
+    };
+    if (includeSource) {
+      entry.source = sanitizePunctuatedSource(candidate.source, source.text);
     }
+    byId.set(candidate.id, entry);
   });
 
   return {
-    segments: sourceSegments.map((source) => ({
-      id: source.id,
-      text: translatedById.get(source.id) || "",
-      error: translatedById.has(source.id)
-        ? ""
-        : "Missing or invalid Chinese translation",
-    })),
+    segments: sourceSegments.map((source) => {
+      const entry = byId.get(source.id);
+      if (entry) return { id: source.id, ...entry };
+      if (!includeSource) {
+        return {
+          id: source.id,
+          text: "",
+          error: "Missing or invalid Chinese translation",
+        };
+      }
+      return {
+        id: source.id,
+        text: "",
+        source: "",
+        error: "Missing or invalid Chinese translation",
+      };
+    }),
   };
 }
 
@@ -1624,13 +1770,13 @@ async function handleTranslateContent(
       return { success: false, error: "DeepSeek API key not configured" };
     }
 
+    const isTranscriptBatch = contentType === "transcriptBatch";
     const sourceSegments = validateTranscriptBatchRequest(content);
     const langName = "Simplified Chinese";
     const baseRules = await getTranslationBaseRules(targetLanguage);
-    const promptSection =
-      contentType === "transcriptBatch"
-        ? "Transcript batch translation"
-        : "Interface content translation";
+    const promptSection = isTranscriptBatch
+      ? "Transcript batch translation"
+      : "Interface content translation";
     const systemPrompt = await loadPromptSection(
       "translation.md",
       promptSection,
@@ -1641,9 +1787,11 @@ async function handleTranslateContent(
       },
     );
     const userContent = JSON.stringify({ segments: sourceSegments });
+    // Transcript batches also return the punctuated source, so they need a
+    // larger output budget than interface copy.
     const translationOptions = {
       temperature: 0.2,
-      maxTokens: 1536,
+      maxTokens: isTranscriptBatch ? 3072 : 1536,
       responseFormat: { type: "json_object" },
     };
     let result = await callAiTranslation(
@@ -1663,7 +1811,9 @@ async function handleTranslateContent(
     if (!result.success) return result;
 
     const parsed = parseLooseJson(result.text);
-    const aligned = normalizeTranslatedSegmentBatch(parsed, sourceSegments);
+    const aligned = normalizeTranslatedSegmentBatch(parsed, sourceSegments, {
+      includeSource: isTranscriptBatch,
+    });
     if (!aligned.segments.some((segment) => segment.text)) {
       return {
         success: false,
@@ -1720,7 +1870,10 @@ globalThis.__YTD_TRANSLATION_TESTING__ = {
   callAiTranslation,
   validateTranscriptBatchRequest,
   normalizeTranslatedSegmentBatch,
+  sourceContentSignature,
+  sanitizePunctuatedSource,
   handleSaveNote,
+  handleExplainSelection,
   handleTranslateContent,
   closePanelForTab,
   updatePanelForTab,
