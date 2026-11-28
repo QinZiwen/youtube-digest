@@ -99,6 +99,8 @@ function sendTranslationMessage(message) {
 let autoScrollEnabled = true; // True = scroll transcript to follow video playback
 let autoScrollInterval = null; // setInterval ID for polling video time
 let lastAutoScrollTime = 0; // Timestamp of last programmatic scroll (ignores scroll events within 1s)
+// Karaoke word highlighting needs finer ticks than the one-second seeking.
+const PLAYBACK_POLL_INTERVAL_MS = 200;
 
 // --- Transcript reading position state ---
 // Session storage survives a side panel close but clears when Chrome closes.
@@ -178,6 +180,7 @@ function groupTranscriptEntries(entries, limits = TRANSCRIPT_SEGMENT_LIMITS) {
     const sentenceParts =
       text.match(/[^.!?;:,。！？；：，]+(?:[.!?;:,。！？；：，]+["')\]”’）】」』]*|$)/g) ||
       [text];
+    const firstPieceIndex = pieces.length;
     let consumedChars = 0;
 
     sentenceParts.forEach((sentencePart) => {
@@ -185,19 +188,33 @@ function groupTranscriptEntries(entries, limits = TRANSCRIPT_SEGMENT_LIMITS) {
       if (!cleanPart) return;
       const oversizedParts = splitOversizedThought(cleanPart, limits.maxChars);
       oversizedParts.forEach((part, partIndex) => {
-        const ratio = text.length ? Math.min(1, consumedChars / text.length) : 0;
+        const startRatio = text.length
+          ? Math.min(1, consumedChars / text.length)
+          : 0;
+        consumedChars += part.length + 1;
+        const endRatio = text.length
+          ? Math.min(1, consumedChars / text.length)
+          : 0;
         pieces.push({
           text: part,
-          start: start + duration * ratio,
+          start: start + duration * startRatio,
+          // Piece end feeds karaoke word timing. Missing durations are resolved
+          // from the next piece or the segment end in the renderer.
+          end: duration > 0 ? start + duration * endRatio : null,
           semanticEnd:
             /[.!?。！？]["')\]”’）】」』]*$/.test(part) ||
             oversizedParts.length > 1,
           clauseEnd: /[;:,；：，]["')\]”’）】」』]*$/.test(part),
           sourceOrder: `${entryIndex}:${partIndex}`,
         });
-        consumedChars += part.length + 1;
       });
     });
+
+    // Anchor the cue end to the caption's own duration instead of the final
+    // character ratio, so word timing cannot drift short.
+    if (duration > 0 && pieces.length > firstPieceIndex) {
+      pieces[pieces.length - 1].end = start + duration;
+    }
   });
 
   const grouped = [];
@@ -207,17 +224,27 @@ function groupTranscriptEntries(entries, limits = TRANSCRIPT_SEGMENT_LIMITS) {
     if (!current || !current.text.trim()) return;
     const index = grouped.length;
     const text = normalizeCaptionText(current.text);
+    const lastPiece = current.pieces[current.pieces.length - 1];
     grouped.push({
       id: `segment-${index}-${Math.round(current.start * 1000)}`,
       start: current.start,
+      end: Number.isFinite(lastPiece?.end) ? lastPiece.end : null,
       text,
       texts: [text],
+      // Caption-level piece boundaries let karaoke timing stay aligned inside
+      // multi-caption segments without changing the visible text.
+      pieces: current.pieces,
     });
     current = null;
   };
 
   pieces.forEach((piece) => {
-    if (!current) current = { start: piece.start, text: "" };
+    if (!current) current = { start: piece.start, text: "", pieces: [] };
+    current.pieces.push({
+      text: piece.text,
+      start: piece.start,
+      end: piece.end,
+    });
     current.text = normalizeCaptionText(`${current.text} ${piece.text}`);
     const elapsed = Math.max(0, piece.start - current.start);
     const comfortablySized = current.text.length >= limits.minChars;
@@ -247,6 +274,174 @@ function groupTranscriptEntries(entries, limits = TRANSCRIPT_SEGMENT_LIMITS) {
   flush();
 
   return grouped;
+}
+
+// ============================================================
+// KARAOKE WORD SYNC (English original text only)
+// ============================================================
+// Supadata captions carry cue-level timestamps, not word timestamps. Word
+// windows are therefore estimated by spreading each caption piece across its
+// words. This only decorates the English original text; translations, Notes,
+// Overview, and every other surface stay untouched.
+
+const KARAOKE_WORDS_PER_SECOND = 2.5;
+
+/** True when the fetched transcript is English (the product's only source lang). */
+function isEnglishTranscript() {
+  const language = String(
+    currentTranscriptLanguage || currentTranscript?.[0]?.language || "",
+  ).toLowerCase();
+  return !language || language === "en" || language.startsWith("en-");
+}
+
+/** Karaoke runs only when the English original is actually visible. */
+function isKaraokeEnabled() {
+  return (
+    Boolean(currentTranscript) &&
+    (currentTranscriptMode === "original" ||
+      currentTranscriptMode === "bilingual") &&
+    isEnglishTranscript()
+  );
+}
+
+function hasKaraokeWordChars(token) {
+  return /[A-Za-z0-9À-ɏ]/.test(token);
+}
+
+/**
+ * Splits text into whitespace-delimited words, skipping inline tags and
+ * punctuation-only tokens so timing stays aligned with what is highlighted.
+ */
+function tokenizeKaraokeWords(text) {
+  const tokens = [];
+  const matcher = /<[^>]*>|[^\s<]+/g;
+  let match;
+  while ((match = matcher.exec(String(text || "")))) {
+    if (match[0].startsWith("<")) continue;
+    if (!hasKaraokeWordChars(match[0])) continue;
+    tokens.push(match[0]);
+  }
+  return tokens;
+}
+
+/** Longer words and clause ends get a slightly larger share of the cue time. */
+function karaokeWordWeight(token) {
+  const letters = String(token).replace(/[^A-Za-z0-9']/g, "");
+  let weight = Math.max(1, letters.length);
+  if (/[.!?]["')\]”’）】」』]*$/.test(token)) weight += 2;
+  else if (/[,;:]["')\]”’）】」』]*$/.test(token)) weight += 1;
+  return weight;
+}
+
+function estimateKaraokeSegmentEnd(segment, start) {
+  const words = tokenizeKaraokeWords(segment?.text).length;
+  return start + Math.max(1.2, words / KARAOKE_WORDS_PER_SECOND);
+}
+
+/**
+ * Estimates one [start, end] window per visible word. Caption pieces provide
+ * cue-level boundaries; words inside a piece are spread by weight. A source
+ * that was repunctuated into a different token count falls back to one even
+ * spread across the whole segment.
+ *
+ * @param {string} text - The displayed English text
+ * @param {Object} segment - Grouped segment with start, end, and pieces
+ * @returns {Array<{start:number, end:number}>}
+ */
+function buildWordTimings(text, segment) {
+  const tokens = tokenizeKaraokeWords(text);
+  if (!tokens.length || !segment) return [];
+
+  const start = Math.max(0, Number(segment.start) || 0);
+  const rawEnd = Number(segment.end);
+  const end =
+    Number.isFinite(rawEnd) && rawEnd > start
+      ? rawEnd
+      : estimateKaraokeSegmentEnd(segment, start);
+
+  const pieces = Array.isArray(segment.pieces) ? segment.pieces : [];
+  const pieceWordCounts = pieces.map(
+    (piece) => tokenizeKaraokeWords(piece.text).length,
+  );
+  const pieceTotal = pieceWordCounts.reduce((sum, count) => sum + count, 0);
+
+  const slices = [];
+  let sliceWordCounts = [];
+  if (pieces.length && pieceTotal === tokens.length) {
+    sliceWordCounts = pieceWordCounts;
+    pieces.forEach((piece, index) => {
+      const pieceStart = Number(piece.start);
+      const pieceEnd = Number(piece.end);
+      const nextStart = Number(pieces[index + 1]?.start);
+      const sliceStart = Math.min(
+        end,
+        Math.max(start, Number.isFinite(pieceStart) ? pieceStart : start),
+      );
+      let sliceEnd = Number.isFinite(pieceEnd) ? pieceEnd : nextStart;
+      if (!Number.isFinite(sliceEnd) || sliceEnd < sliceStart) sliceEnd = end;
+      slices.push({
+        start: sliceStart,
+        end: Math.max(sliceStart, Math.min(end, sliceEnd)),
+      });
+    });
+  } else {
+    sliceWordCounts = [tokens.length];
+    slices.push({ start, end });
+  }
+
+  const timings = [];
+  let tokenIndex = 0;
+  // Caption cues can overlap slightly. Enforce a monotonic cursor so two
+  // words are never highlighted as current at the same time.
+  let cursor = start;
+  slices.forEach((slice, index) => {
+    const words = tokens.slice(tokenIndex, tokenIndex + sliceWordCounts[index]);
+    tokenIndex += words.length;
+    if (!words.length) return;
+    const weights = words.map(karaokeWordWeight);
+    const totalWeight = weights.reduce((sum, weight) => sum + weight, 0) || 1;
+    const sliceStart = Math.max(slice.start, cursor);
+    const sliceEnd = Math.max(slice.end, sliceStart);
+    const sliceDuration = sliceEnd - sliceStart;
+    let wordCursor = sliceStart;
+    words.forEach((token, wordIndex) => {
+      const wordEnd =
+        wordIndex === words.length - 1
+          ? sliceEnd
+          : wordCursor + (sliceDuration * weights[wordIndex]) / totalWeight;
+      timings.push({ start: wordCursor, end: wordEnd });
+      wordCursor = wordEnd;
+    });
+    cursor = sliceEnd;
+  });
+
+  return timings;
+}
+
+/**
+ * Wraps each English word in a span carrying its estimated time window. The
+ * text is escaped by renderSubtitleInlineMarkup first, so only the allowlisted
+ * inline tags survive and word content stays safe.
+ */
+function renderKaraokeInlineMarkup(text, timings) {
+  const html = renderSubtitleInlineMarkup(text);
+  if (!Array.isArray(timings) || !timings.length) return html;
+
+  let wordIndex = 0;
+  return html.replace(/(<[^>]+>)|([^\s<]+)/g, (match, tag, word) => {
+    if (tag) return tag;
+    if (!hasKaraokeWordChars(word)) return word;
+    const timing = timings[wordIndex];
+    wordIndex += 1;
+    if (!timing) return word;
+    return `<span class="karaoke-word" data-karaoke-start="${timing.start.toFixed(3)}" data-karaoke-end="${timing.end.toFixed(3)}">${word}</span>`;
+  });
+}
+
+/** Renders the English original, with karaoke spans only when eligible. */
+function renderOriginalTranscriptText(text, segment) {
+  if (!isKaraokeEnabled()) return renderSubtitleInlineMarkup(text);
+  return renderKaraokeInlineMarkup(text, buildWordTimings(text, segment));
 }
 
 // ============================================================
@@ -1087,7 +1282,7 @@ function renderTranscript() {
     div.innerHTML = `
       <span class="transcript-time">${timestamp}</span>
       <span class="transcript-copy">
-        <span class="transcript-text">${renderSubtitleInlineMarkup(displayText)}</span>
+        <span class="transcript-text">${renderOriginalTranscriptText(displayText, group)}</span>
         ${renderTranscriptLanguageNotes(entry)}
       </span>
     `;
@@ -2264,8 +2459,11 @@ function startPlaybackTracking() {
   document.getElementById("followPlaybackBtn").style.display =
     willRestoreReadingPosition ? "block" : "none";
 
-  // Poll video time every 500ms
-  autoScrollInterval = setInterval(() => playbackTrackingTick(), 500);
+  // Poll video time often enough for karaoke word highlighting.
+  autoScrollInterval = setInterval(
+    () => playbackTrackingTick(),
+    PLAYBACK_POLL_INTERVAL_MS,
+  );
 
   // Listen for manual scrolls on the content area
   const contentArea = document.getElementById("contentArea");
@@ -2291,6 +2489,7 @@ function stopPlaybackTracking() {
     .querySelectorAll(".transcript-entry.active-playback")
     .forEach((el) => {
       el.classList.remove("active-playback");
+      clearKaraokeHighlight(el);
     });
 }
 
@@ -2345,13 +2544,15 @@ function highlightActiveEntry(currentSeconds) {
   const entries = transcriptList.querySelectorAll(".transcript-entry");
   if (entries.length === 0) return;
 
-  // Find the entry whose time range contains the current playback time
+  // Find the entry whose time range contains the current playback time.
+  // Fractional seconds keep karaoke words aligned with the caption timing.
   let activeEntry = null;
   entries.forEach((entry, index) => {
-    const entrySeconds = parseInt(entry.dataset.seconds);
+    const entrySeconds = parseFloat(entry.dataset.seconds);
+    if (!Number.isFinite(entrySeconds)) return;
     const nextEntry = entries[index + 1];
     const nextSeconds = nextEntry
-      ? parseInt(nextEntry.dataset.seconds)
+      ? parseFloat(nextEntry.dataset.seconds)
       : Infinity;
 
     if (currentSeconds >= entrySeconds && currentSeconds < nextSeconds) {
@@ -2361,18 +2562,57 @@ function highlightActiveEntry(currentSeconds) {
 
   if (!activeEntry) return;
 
-  // Skip if this entry is already highlighted (no DOM thrashing)
-  if (activeEntry.classList.contains("active-playback")) return;
+  if (!activeEntry.classList.contains("active-playback")) {
+    // Remove old highlight, add new one.
+    entries.forEach((entry) => {
+      if (entry === activeEntry) return;
+      entry.classList.remove("active-playback");
+      clearKaraokeHighlight(entry);
+    });
+    activeEntry.classList.add("active-playback");
 
-  // Remove old highlight, add new one
-  entries.forEach((e) => e.classList.remove("active-playback"));
-  activeEntry.classList.add("active-playback");
-
-  // Only scroll if auto-scroll is enabled
-  if (autoScrollEnabled) {
-    lastAutoScrollTime = Date.now();
-    activeEntry.scrollIntoView({ behavior: "smooth", block: "center" });
+    // Only scroll if auto-scroll is enabled.
+    if (autoScrollEnabled) {
+      lastAutoScrollTime = Date.now();
+      activeEntry.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
   }
+
+  updateKaraokeHighlight(activeEntry, currentSeconds);
+}
+
+/** Resets word highlighting before an entry leaves the active state. */
+function clearKaraokeHighlight(entry) {
+  if (!entry) return;
+  entry
+    .querySelectorAll(
+      ".karaoke-word.karaoke-sung, .karaoke-word.karaoke-current",
+    )
+    .forEach((word) => {
+      word.classList.remove("karaoke-sung", "karaoke-current");
+    });
+}
+
+/**
+ * Marks the active entry's English words as spoken, current, or upcoming.
+ * Only word spans inside the active row are touched, so the rest of the
+ * transcript keeps its normal styling.
+ */
+function updateKaraokeHighlight(entry, currentSeconds) {
+  if (!entry) return;
+  entry.querySelectorAll(".karaoke-word").forEach((word) => {
+    const start = parseFloat(word.dataset.karaokeStart);
+    const end = parseFloat(word.dataset.karaokeEnd);
+    const spoken = Number.isFinite(end) && currentSeconds >= end;
+    const current =
+      Number.isFinite(start) &&
+      Number.isFinite(end) &&
+      currentSeconds >= start &&
+      currentSeconds < end;
+
+    word.classList.toggle("karaoke-sung", spoken && !current);
+    word.classList.toggle("karaoke-current", current);
+  });
 }
 
 /**
@@ -2729,7 +2969,10 @@ function renderTranscriptLanguageNotes(entry) {
 
 function renderTranscriptSegmentContent(segment, mode, cached, error) {
   const entry = normalizeTranscriptCacheEntry(cached);
-  const original = renderSubtitleInlineMarkup(entry.source || segment.text);
+  const original = renderOriginalTranscriptText(
+    entry.source || segment.text,
+    segment,
+  );
   const translated = entry.translation;
   let translationHtml = "";
   if (translated) {
@@ -3043,4 +3286,6 @@ globalThis.__YTD_TRANSCRIPT_TESTING__ = {
   renderTranscriptLanguageNotes,
   normalizeTranscriptCacheEntry,
   transcriptSourceForDisplay,
+  buildWordTimings,
+  renderKaraokeInlineMarkup,
 };

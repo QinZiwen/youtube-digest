@@ -936,6 +936,27 @@ body {
   font-weight: 600;
 }
 
+/* Karaoke word sync for the English original text only. */
+.transcript-entry.active-playback .karaoke-word {
+  color: var(--text-secondary);
+  transition: color 120ms linear;
+}
+
+.transcript-entry.active-playback .karaoke-word.karaoke-sung {
+  color: var(--text);
+}
+
+.transcript-entry.active-playback .karaoke-word.karaoke-current {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .transcript-entry.active-playback .karaoke-word {
+    transition: none;
+  }
+}
+
 /* Follow playback button — floating pill */
 .follow-playback-btn {
   position: fixed;

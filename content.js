@@ -142,7 +142,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // Return the current video playback time (used by auto-scroll)
     const video = document.querySelector("video.html5-main-video");
     sendResponse({
-      currentTime: video ? Math.floor(video.currentTime) : 0,
+      // Sub-second precision drives karaoke word highlighting.
+      currentTime: video ? Math.round(video.currentTime * 1000) / 1000 : 0,
       paused: video ? video.paused : true,
     });
     return false;

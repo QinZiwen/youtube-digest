@@ -729,16 +729,18 @@ async function handleFetchTranscript(videoId) {
           const cleanText = chunk.text.replace(/>> ?/g, "").trim();
           if (!cleanText) continue; // Skip if nothing left after cleanup
 
-          // offset is in milliseconds, convert to seconds
-          const startSeconds = Math.floor((chunk.offset || 0) / 1000);
-          const minutes = Math.floor(startSeconds / 60);
-          const seconds = startSeconds % 60;
+          // Keep fractional seconds so word-level karaoke sync can use
+          // sub-second caption timing. Display timestamps stay whole seconds.
+          const startSeconds = Math.max(0, (Number(chunk.offset) || 0) / 1000);
+          const roundedSeconds = Math.floor(startSeconds);
+          const minutes = Math.floor(roundedSeconds / 60);
+          const seconds = roundedSeconds % 60;
           const timestamp = `${minutes}:${String(seconds).padStart(2, "0")}`;
 
           transcript.push({
             text: cleanText,
             start: startSeconds,
-            duration: Math.floor((chunk.duration || 0) / 1000),
+            duration: Math.max(0, (Number(chunk.duration) || 0) / 1000),
             language: chunk.lang || data.lang || null,
           });
 
@@ -817,15 +819,17 @@ async function pollTranscriptJob(jobId, supadataApiKey) {
             const cleanText = chunk.text.replace(/>> ?/g, "").trim();
             if (!cleanText) continue;
 
-            const startSeconds = Math.floor((chunk.offset || 0) / 1000);
-            const minutes = Math.floor(startSeconds / 60);
-            const seconds = startSeconds % 60;
+            // Keep fractional seconds for word-level karaoke sync.
+            const startSeconds = Math.max(0, (Number(chunk.offset) || 0) / 1000);
+            const roundedSeconds = Math.floor(startSeconds);
+            const minutes = Math.floor(roundedSeconds / 60);
+            const seconds = roundedSeconds % 60;
             const timestamp = `${minutes}:${String(seconds).padStart(2, "0")}`;
 
             transcript.push({
               text: cleanText,
               start: startSeconds,
-              duration: Math.floor((chunk.duration || 0) / 1000),
+              duration: Math.max(0, (Number(chunk.duration) || 0) / 1000),
               language: chunk.lang || data.lang || null,
             });
             transcriptTextPlain += cleanText + " ";
