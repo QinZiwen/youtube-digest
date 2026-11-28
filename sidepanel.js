@@ -32,7 +32,8 @@ let errorAction = null;
 // --- Translation state ---
 // The universal language control supports original content, Chinese, and an
 // aligned bilingual view across Transcript, Overview, and Notes.
-let currentTranscriptMode = "original";
+let currentTranscriptMode = "bilingual";
+const DEFAULT_TRANSCRIPT_MODE = "bilingual";
 const DISPLAY_LANGUAGE_MODE_KEY = "ytd_display_language_modes_by_video";
 const DISPLAY_LANGUAGE_MODES = new Set(["original", "zh", "bilingual"]);
 let translationGeneration = 0; // Invalidates responses from older UI modes/videos.
@@ -253,7 +254,7 @@ function groupTranscriptEntries(entries, limits = TRANSCRIPT_SEGMENT_LIMITS) {
 // ============================================================
 
 document.addEventListener("DOMContentLoaded", async () => {
-  setTranscriptModeButtons("original");
+  setTranscriptModeButtons(DEFAULT_TRANSCRIPT_MODE);
   setupEventListeners();
   await evictOldCacheEntries(20);
 
@@ -607,7 +608,7 @@ async function startDigest(videoId, videoUrl) {
     // Restore semantic-segment translations from persistent storage.
     if (cached.paragraphCache) {
       for (const [key, value] of Object.entries(cached.paragraphCache)) {
-        transcriptParagraphCache.set(key, value);
+        transcriptParagraphCache.set(key, normalizeTranscriptCacheEntry(value));
       }
     }
     if (cached.interfaceCache) {
@@ -1080,10 +1081,15 @@ function renderTranscript() {
     const minutes = Math.floor(group.start / 60);
     const seconds = Math.floor(group.start % 60);
     const timestamp = `${minutes}:${String(seconds).padStart(2, "0")}`;
+    const entry = getTranscriptCacheEntry(group);
+    const displayText = entry.source || group.text;
 
     div.innerHTML = `
       <span class="transcript-time">${timestamp}</span>
-      <span class="transcript-text">${renderSubtitleInlineMarkup(group.text)}</span>
+      <span class="transcript-copy">
+        <span class="transcript-text">${renderSubtitleInlineMarkup(displayText)}</span>
+        ${renderTranscriptLanguageNotes(entry)}
+      </span>
     `;
 
     div.addEventListener("click", (event) =>
@@ -1257,7 +1263,11 @@ function refreshTranscriptSearch({ preserveIndex = false, scroll = true } = {}) 
         {
           acceptNode(node) {
             const parent = node.parentElement;
-            if (!node.nodeValue || parent?.closest("button")) {
+            if (
+              !node.nodeValue ||
+              parent?.closest("button") ||
+              parent?.closest(".transcript-language-notes")
+            ) {
               return NodeFilter.FILTER_REJECT;
             }
             return NodeFilter.FILTER_ACCEPT;
@@ -1333,14 +1343,25 @@ function setupTranscriptSearch() {
 }
 
 function getDisplayedTranscriptText() {
-  if (currentTranscriptMode === "original") return currentTranscriptText || "";
-  return getActiveTranscriptSegments()
+  const segments = getActiveTranscriptSegments();
+  if (currentTranscriptMode === "original") {
+    if (!segments.length) return currentTranscriptText || "";
+    const hasPunctuated = segments.some((segment) => getCachedSource(segment));
+    if (!hasPunctuated) return currentTranscriptText || "";
+    return segments
+      .map((segment) => transcriptSourceForDisplay(segment))
+      .join("\n\n");
+  }
+  return segments
     .map((segment) => {
-      const translated = transcriptParagraphCache.get(
-        transcriptTranslationCacheKey(segment),
-      );
-      if (currentTranscriptMode === "zh") return translated || segment.text;
-      return translated ? `${segment.text}\n${translated}` : segment.text;
+      const entry = getTranscriptCacheEntry(segment);
+      const sourceText = entry.source || segment.text;
+      if (currentTranscriptMode === "zh") {
+        return entry.translation || sourceText;
+      }
+      return entry.translation
+        ? `${sourceText}\n${entry.translation}`
+        : sourceText;
     })
     .join("\n\n");
 }
@@ -1925,7 +1946,9 @@ async function showExplanation(selectedText) {
  * Gets surrounding context from the transcript for the selected text.
  */
 function getTranscriptContext(selectedText) {
-  const fullText = currentTranscriptText || "";
+  // Selection comes from the visible (possibly punctuated) transcript, so look
+  // up context in the same displayed text before falling back to the raw feed.
+  const fullText = getDisplayedTranscriptText() || currentTranscriptText || "";
   const index = fullText.indexOf(selectedText);
 
   if (index === -1) return "";
@@ -2517,17 +2540,18 @@ function restorePendingTranscriptViewState(videoId) {
 
 async function loadDisplayLanguageMode(videoId) {
   if (!videoId) {
-    setTranscriptModeButtons("original");
-    return "original";
+    currentTranscriptMode = DEFAULT_TRANSCRIPT_MODE;
+    setTranscriptModeButtons(currentTranscriptMode);
+    return currentTranscriptMode;
   }
   try {
     const stored = await chrome.storage.local.get(DISPLAY_LANGUAGE_MODE_KEY);
     const mode = stored?.[DISPLAY_LANGUAGE_MODE_KEY]?.[videoId]?.mode;
     currentTranscriptMode = DISPLAY_LANGUAGE_MODES.has(mode)
       ? mode
-      : "original";
+      : DEFAULT_TRANSCRIPT_MODE;
   } catch (error) {
-    currentTranscriptMode = "original";
+    currentTranscriptMode = DEFAULT_TRANSCRIPT_MODE;
   }
   setTranscriptModeButtons(currentTranscriptMode);
   return currentTranscriptMode;
@@ -2554,6 +2578,83 @@ function getActiveTranscriptSegments() {
 
 function transcriptTranslationCacheKey(segment) {
   return `${currentVideoId}:zh:semantic:${segment.id}`;
+}
+
+function normalizeVocabularyList(value) {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set();
+  const items = [];
+  for (const item of value) {
+    if (items.length >= 4) break;
+    const term = typeof item?.term === "string" ? item.term.trim() : "";
+    const meaning =
+      typeof item?.meaning === "string" ? item.meaning.trim() : "";
+    if (!term || !meaning) continue;
+    const key = term.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    items.push({ term, meaning });
+  }
+  return items;
+}
+
+function normalizeGrammarList(value) {
+  if (!Array.isArray(value)) return [];
+  const items = [];
+  for (const item of value) {
+    if (items.length >= 2) break;
+    const point = typeof item?.point === "string" ? item.point.trim() : "";
+    const explanation =
+      typeof item?.explanation === "string" ? item.explanation.trim() : "";
+    if (!point || !explanation) continue;
+    items.push({ point, explanation });
+  }
+  return items;
+}
+
+/**
+ * Normalizes a stored transcript translation. Older cache entries held a plain
+ * Chinese string; they are upgraded to the structured shape with no notes.
+ */
+function normalizeTranscriptCacheEntry(value) {
+  if (typeof value === "string") {
+    return { source: "", translation: value, vocabulary: [], grammar: [] };
+  }
+  if (!value || typeof value !== "object") {
+    return { source: "", translation: "", vocabulary: [], grammar: [] };
+  }
+  return {
+    source: typeof value.source === "string" ? value.source : "",
+    translation: typeof value.translation === "string" ? value.translation : "",
+    vocabulary: normalizeVocabularyList(value.vocabulary),
+    grammar: normalizeGrammarList(value.grammar),
+  };
+}
+
+function getTranscriptCacheEntry(segment) {
+  if (!segment) return normalizeTranscriptCacheEntry(null);
+  return normalizeTranscriptCacheEntry(
+    transcriptParagraphCache.get(transcriptTranslationCacheKey(segment)),
+  );
+}
+
+function setTranscriptCacheEntry(segment, entry) {
+  transcriptParagraphCache.set(
+    transcriptTranslationCacheKey(segment),
+    normalizeTranscriptCacheEntry(entry),
+  );
+}
+
+function hasCachedTranslation(segment) {
+  return Boolean(getTranscriptCacheEntry(segment).translation);
+}
+
+function getCachedSource(segment) {
+  return getTranscriptCacheEntry(segment).source;
+}
+
+function transcriptSourceForDisplay(segment) {
+  return getCachedSource(segment) || segment.text;
 }
 
 function setTranscriptModeButtons(mode) {
@@ -2602,8 +2703,34 @@ async function handleDisplayLanguageModeChange(mode) {
   }
 }
 
-function renderTranscriptSegmentContent(segment, mode, translated, error) {
-  const original = renderSubtitleInlineMarkup(segment.text);
+function renderTranscriptLanguageNotes(entry) {
+  const normalized = normalizeTranscriptCacheEntry(entry);
+  const vocabulary = normalized.vocabulary
+    .map(
+      (item) =>
+        `<span class="transcript-vocab-item"><span class="transcript-vocab-term">${escapeHtml(item.term)}</span><span class="transcript-vocab-meaning">${escapeHtml(item.meaning)}</span></span>`,
+    )
+    .join("");
+  const grammar = normalized.grammar
+    .map(
+      (item) =>
+        `<span class="transcript-grammar-item"><span class="transcript-grammar-point">${escapeHtml(item.point)}</span><span class="transcript-grammar-explanation">${escapeHtml(item.explanation)}</span></span>`,
+    )
+    .join("");
+  if (!vocabulary && !grammar) return "";
+  const vocabularyGroup = vocabulary
+    ? `<span class="transcript-note-group"><span class="transcript-note-label">Vocabulary</span>${vocabulary}</span>`
+    : "";
+  const grammarGroup = grammar
+    ? `<span class="transcript-note-group"><span class="transcript-note-label">Grammar</span>${grammar}</span>`
+    : "";
+  return `<span class="transcript-language-notes">${vocabularyGroup}${grammarGroup}</span>`;
+}
+
+function renderTranscriptSegmentContent(segment, mode, cached, error) {
+  const entry = normalizeTranscriptCacheEntry(cached);
+  const original = renderSubtitleInlineMarkup(entry.source || segment.text);
+  const translated = entry.translation;
   let translationHtml = "";
   if (translated) {
     translationHtml = renderSubtitleInlineMarkup(translated);
@@ -2612,12 +2739,13 @@ function renderTranscriptSegmentContent(segment, mode, translated, error) {
   } else {
     translationHtml = "Waiting for translation…";
   }
+  const notesHtml = renderTranscriptLanguageNotes(entry);
 
   if (mode === "bilingual") {
-    return `<span class="transcript-copy"><span class="transcript-original">${original}</span><span class="transcript-translation ${translated ? "" : error ? "translation-error" : "translation-pending"}">${translationHtml}</span></span>`;
+    return `<span class="transcript-copy"><span class="transcript-original">${original}</span><span class="transcript-translation ${translated ? "" : error ? "translation-error" : "translation-pending"}">${translationHtml}</span>${notesHtml}</span>`;
   }
 
-  return `<span class="transcript-copy"><span class="transcript-translation ${translated ? "" : error ? "translation-error" : "translation-pending"}">${translationHtml}</span></span>`;
+  return `<span class="transcript-copy"><span class="transcript-translation ${translated ? "" : error ? "translation-error" : "translation-pending"}">${translationHtml}</span>${notesHtml}</span>`;
 }
 
 function renderTranscriptModeRows(segments, mode) {
@@ -2631,10 +2759,9 @@ function renderTranscriptModeRows(segments, mode) {
   const rows = [];
   segments.forEach((segment, index) => {
     const div = document.createElement("div");
-    const cached = transcriptParagraphCache.get(
-      transcriptTranslationCacheKey(segment),
-    );
-    div.className = `transcript-entry ${cached ? "translated" : "translating"}`;
+    const entry = getTranscriptCacheEntry(segment);
+    const translated = Boolean(entry.translation);
+    div.className = `transcript-entry ${translated ? "translated" : "translating"}`;
     div.dataset.seconds = segment.start;
     div.dataset.segmentId = segment.id;
     div.dataset.segmentIndex = index;
@@ -2644,7 +2771,7 @@ function renderTranscriptModeRows(segments, mode) {
     const timestamp = `${minutes}:${String(seconds).padStart(2, "0")}`;
     div.innerHTML = `
       <span class="transcript-time">${timestamp}</span>
-      ${renderTranscriptSegmentContent(segment, mode, cached, "")}
+      ${renderTranscriptSegmentContent(segment, mode, entry, "")}
     `;
     div.addEventListener("click", (event) =>
       seekFromTranscriptEntryClick(event, segment.start),
@@ -2665,23 +2792,31 @@ function renderTranscriptModeRows(segments, mode) {
  * missing IDs remain explicit errors, never positional guesses.
  */
 function alignTranslatedSegmentBatch(sourceSegments, responseSegments) {
-  const translatedById = new Map();
+  const byId = new Map();
   if (Array.isArray(responseSegments)) {
     responseSegments.forEach((item) => {
-      if (!item || typeof item.id !== "string" || typeof item.text !== "string")
-        return;
-      const text = item.text.trim();
-      if (text && !translatedById.has(item.id)) {
-        translatedById.set(item.id, text);
-      }
+      if (!item || typeof item.id !== "string" || byId.has(item.id)) return;
+      byId.set(item.id, {
+        text: typeof item.text === "string" ? item.text.trim() : "",
+        source: typeof item.source === "string" ? item.source.trim() : "",
+        vocabulary: normalizeVocabularyList(item.vocabulary),
+        grammar: normalizeGrammarList(item.grammar),
+      });
     });
   }
 
-  return sourceSegments.map((segment) => ({
-    id: segment.id,
-    text: translatedById.get(segment.id) || "",
-    error: translatedById.has(segment.id) ? "" : "Translation unavailable.",
-  }));
+  return sourceSegments.map((segment) => {
+    const item = byId.get(segment.id);
+    const text = item?.text || "";
+    return {
+      id: segment.id,
+      text,
+      source: item?.source || "",
+      vocabulary: item?.vocabulary || [],
+      grammar: item?.grammar || [],
+      error: text ? "" : "Translation unavailable.",
+    };
+  });
 }
 
 function updateTranslatedRow(segment, index, alignedItem, generation) {
@@ -2691,11 +2826,14 @@ function updateTranslatedRow(segment, index, alignedItem, generation) {
   );
   if (!row) return;
 
-  if (alignedItem.text) {
-    transcriptParagraphCache.set(
-      transcriptTranslationCacheKey(segment),
-      alignedItem.text,
-    );
+  const entry = {
+    source: alignedItem.source || "",
+    translation: alignedItem.text || "",
+    vocabulary: alignedItem.vocabulary || [],
+    grammar: alignedItem.grammar || [],
+  };
+  if (entry.translation || entry.source) {
+    setTranscriptCacheEntry(segment, entry);
   }
 
   const copy = row.querySelector(".transcript-copy");
@@ -2703,13 +2841,13 @@ function updateTranslatedRow(segment, index, alignedItem, generation) {
     copy.outerHTML = renderTranscriptSegmentContent(
       segment,
       currentTranscriptMode,
-      alignedItem.text,
+      entry,
       alignedItem.error,
     );
   }
-  row.classList.toggle("translated", !!alignedItem.text);
+  row.classList.toggle("translated", Boolean(entry.translation));
   row.classList.toggle("translating", false);
-  row.classList.toggle("translation-failed", !alignedItem.text);
+  row.classList.toggle("translation-failed", !entry.translation);
 
   const retry = row.querySelector(".translation-retry-btn");
   if (retry) {
@@ -2845,9 +2983,7 @@ async function translateTranscript() {
 
   const enqueue = (index, force = false) => {
     if (!Number.isInteger(index) || !segments[index]) return;
-    const cached = transcriptParagraphCache.has(
-      transcriptTranslationCacheKey(segments[index]),
-    );
+    const cached = hasCachedTranslation(segments[index]);
     if ((!force && cached) || queued.has(index)) return;
     queue.push(index);
     queued.add(index);
@@ -2904,4 +3040,7 @@ globalThis.__YTD_TRANSCRIPT_TESTING__ = {
   getNavigationUrl,
   renderSubtitleInlineMarkup,
   renderTranscriptSegmentContent,
+  renderTranscriptLanguageNotes,
+  normalizeTranscriptCacheEntry,
+  transcriptSourceForDisplay,
 };

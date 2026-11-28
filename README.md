@@ -18,7 +18,8 @@ YouTube Digest is a bring-your-own-key project installed locally from GitHub. It
 ## New in v1.2.0
 
 - Search transcript words or phrases and move through every match.
-- Use one Original, Chinese, or bilingual setting across Transcript, Overview, and Notes. New videos stay in Original by default.
+- Use one Original, Chinese, or bilingual setting across Transcript, Overview, and Notes. New videos open in bilingual and translate only the segments you scroll into view.
+- Read punctuated English with inline vocabulary and grammar notes. DeepSeek restores the punctuation that native captions omit, translates each segment, and adds its key words and grammar points in the same request.
 - Translate visible Overview and Notes content progressively in small cached batches.
 - Explain selected transcript text or save it directly as a timestamped note.
 - Keep your transcript position across navigation, with the panel closing automatically outside YouTube video pages.
@@ -101,17 +102,19 @@ Keys and settings are stored in Chrome's local extension storage on your device.
 
 1. Open a standard YouTube watch page with captions.
 2. Click the YouTube Digest extension icon to open the side panel.
-3. Read the timestamped transcript, or choose **Original**, **中文**, or **双语**.
+3. Read the timestamped transcript, or choose **Original**, **中文**, or **双语**. The bilingual view shows DeepSeek-restored punctuation, a Chinese translation, and inline vocabulary and grammar notes for each segment as you scroll.
 4. Open **Overview** when you want AI-generated chapters and key quotes.
 5. Select transcript text when you want an AI explanation.
 6. Save a note from the player or a key quote, then revisit it from **Notes**.
+
+Translation is lazy and cached. Opening a video in bilingual translates the visible segments first, and scrolling translates more, so DeepSeek output tokens grow only with how much you read.
 
 ## What works today
 
 - Google Chrome 116 or newer, using the Side Panel API.
 - Standard `youtube.com/watch` video pages.
 - Native subtitle tracks returned by Supadata. YouTube Digest prefers English when available, but may show another native language.
-- Original, Simplified Chinese, and aligned bilingual transcript views.
+- Original, Simplified Chinese, and aligned bilingual transcript views, with DeepSeek-restored punctuation and inline vocabulary and grammar notes in the translated views.
 - AI overviews, selected-text explanations, translation, and automatic note polishing.
 - Local notes and a local cache for recent transcript and digest results.
 - DeepSeek V4 Flash for all published AI features. Other providers require a local code adaptation and are not supported by this published version.

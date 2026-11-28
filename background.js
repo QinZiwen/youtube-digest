@@ -1556,38 +1556,130 @@ function looksLikeChineseTranslation(text, sourceText) {
 }
 
 /**
+ * Reduces text to letters and digits so punctuation-only edits compare equal.
+ * A "punctuated" source must match the original after this normalization;
+ * anything else means the model rewrote the words and must be rejected.
+ */
+function sourceContentSignature(text) {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+function sanitizePunctuatedSource(candidateSource, originalText) {
+  const source =
+    typeof candidateSource === "string" ? candidateSource.trim() : "";
+  if (!source) return "";
+  if (source.length > Math.max(4000, originalText.length * 2)) return "";
+  const originalSignature = sourceContentSignature(originalText);
+  if (!originalSignature) return "";
+  if (sourceContentSignature(source) !== originalSignature) return "";
+  // Store nothing when the model left the text unchanged.
+  return source === originalText ? "" : source;
+}
+
+function normalizeVocabularyItems(value) {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set();
+  const items = [];
+  for (const item of value) {
+    if (items.length >= 4) break;
+    const term = typeof item?.term === "string" ? item.term.trim() : "";
+    const meaning =
+      typeof item?.meaning === "string" ? item.meaning.trim() : "";
+    if (!term || !meaning || term.length > 64 || meaning.length > 200) continue;
+    const key = term.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    items.push({ term, meaning });
+  }
+  return items;
+}
+
+function normalizeGrammarItems(value) {
+  if (!Array.isArray(value)) return [];
+  const items = [];
+  for (const item of value) {
+    if (items.length >= 2) break;
+    const point = typeof item?.point === "string" ? item.point.trim() : "";
+    const explanation =
+      typeof item?.explanation === "string" ? item.explanation.trim() : "";
+    if (
+      !point ||
+      !explanation ||
+      point.length > 120 ||
+      explanation.length > 300
+    ) {
+      continue;
+    }
+    items.push({ point, explanation });
+  }
+  return items;
+}
+
+/**
  * Aligns untrusted model output by exact stable ID. Missing, duplicated,
  * unknown, empty, or clearly non-Chinese values become explicit row errors.
+ * Transcript batches additionally carry punctuation, vocabulary, and grammar;
+ * interface batches keep the original { id, text, error } shape.
  */
-function normalizeTranslatedSegmentBatch(parsed, sourceSegments) {
+function normalizeTranslatedSegmentBatch(
+  parsed,
+  sourceSegments,
+  { languageNotes = false } = {},
+) {
   const candidates = Array.isArray(parsed?.segments) ? parsed.segments : [];
   const sourceById = new Map(sourceSegments.map((segment) => [segment.id, segment]));
-  const translatedById = new Map();
+  const seenIds = new Set();
+  const byId = new Map();
 
   candidates.forEach((candidate) => {
     if (
       typeof candidate?.id !== "string" ||
-      typeof candidate?.text !== "string" ||
       !sourceById.has(candidate.id) ||
-      translatedById.has(candidate.id)
+      seenIds.has(candidate.id)
     ) {
       return;
     }
-    const text = candidate.text.trim();
+    seenIds.add(candidate.id);
     const source = sourceById.get(candidate.id);
-    if (text && looksLikeChineseTranslation(text, source.text)) {
-      translatedById.set(candidate.id, text);
+    const text =
+      typeof candidate.text === "string" ? candidate.text.trim() : "";
+    const validTranslation = text && looksLikeChineseTranslation(text, source.text);
+    const entry = {
+      text: validTranslation ? text : "",
+      error: validTranslation
+        ? ""
+        : "Missing or invalid Chinese translation",
+    };
+    if (languageNotes) {
+      entry.source = sanitizePunctuatedSource(candidate.source, source.text);
+      entry.vocabulary = normalizeVocabularyItems(candidate.vocabulary);
+      entry.grammar = normalizeGrammarItems(candidate.grammar);
     }
+    byId.set(candidate.id, entry);
   });
 
   return {
-    segments: sourceSegments.map((source) => ({
-      id: source.id,
-      text: translatedById.get(source.id) || "",
-      error: translatedById.has(source.id)
-        ? ""
-        : "Missing or invalid Chinese translation",
-    })),
+    segments: sourceSegments.map((source) => {
+      const entry = byId.get(source.id);
+      if (entry) return { id: source.id, ...entry };
+      if (!languageNotes) {
+        return {
+          id: source.id,
+          text: "",
+          error: "Missing or invalid Chinese translation",
+        };
+      }
+      return {
+        id: source.id,
+        text: "",
+        source: "",
+        vocabulary: [],
+        grammar: [],
+        error: "Missing or invalid Chinese translation",
+      };
+    }),
   };
 }
 
@@ -1624,13 +1716,13 @@ async function handleTranslateContent(
       return { success: false, error: "DeepSeek API key not configured" };
     }
 
+    const isTranscriptBatch = contentType === "transcriptBatch";
     const sourceSegments = validateTranscriptBatchRequest(content);
     const langName = "Simplified Chinese";
     const baseRules = await getTranslationBaseRules(targetLanguage);
-    const promptSection =
-      contentType === "transcriptBatch"
-        ? "Transcript batch translation"
-        : "Interface content translation";
+    const promptSection = isTranscriptBatch
+      ? "Transcript batch translation"
+      : "Interface content translation";
     const systemPrompt = await loadPromptSection(
       "translation.md",
       promptSection,
@@ -1641,9 +1733,11 @@ async function handleTranslateContent(
       },
     );
     const userContent = JSON.stringify({ segments: sourceSegments });
+    // Transcript batches also return the punctuated source, vocabulary, and
+    // grammar notes, so they need a larger output budget than interface copy.
     const translationOptions = {
       temperature: 0.2,
-      maxTokens: 1536,
+      maxTokens: isTranscriptBatch ? 3072 : 1536,
       responseFormat: { type: "json_object" },
     };
     let result = await callAiTranslation(
@@ -1663,7 +1757,9 @@ async function handleTranslateContent(
     if (!result.success) return result;
 
     const parsed = parseLooseJson(result.text);
-    const aligned = normalizeTranslatedSegmentBatch(parsed, sourceSegments);
+    const aligned = normalizeTranslatedSegmentBatch(parsed, sourceSegments, {
+      languageNotes: isTranscriptBatch,
+    });
     if (!aligned.segments.some((segment) => segment.text)) {
       return {
         success: false,
@@ -1720,6 +1816,8 @@ globalThis.__YTD_TRANSLATION_TESTING__ = {
   callAiTranslation,
   validateTranscriptBatchRequest,
   normalizeTranslatedSegmentBatch,
+  sourceContentSignature,
+  sanitizePunctuatedSource,
   handleSaveNote,
   handleTranslateContent,
   closePanelForTab,

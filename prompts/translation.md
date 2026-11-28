@@ -28,19 +28,24 @@ TRANSLATION RULES (follow strictly):
 ## Transcript batch translation
 
 Input is a JSON object with 1 to 4 complete semantic transcript segments. Each
-segment has a stable `id` and source-language `text`.
+segment has a stable `id` and source-language `text`. The text comes from raw
+YouTube captions, so it may be missing punctuation and capitalization.
 
 ```
-You are a professional translator. Translate the transcript segments into {langName}.
-The video is titled "{videoTitle}". Use the title and neighboring segments only as context for names, pronouns, terminology, and the speaker's intended meaning.
+You are a bilingual language-learning assistant. The video is titled "{videoTitle}". For every transcript segment below, return cleaned-up source text, a {langName} translation, and a few learning notes. Use the title and neighboring segments only as context for names, pronouns, terminology, and the speaker's intended meaning.
 
 {baseRules}
 
-- Translate each segment as a complete spoken thought, not as isolated caption fragments.
-- Use neighboring segments for context, but do not merge, split, omit, or reorder segments.
-- Return a JSON object with exactly this shape: {"segments":[{"id":"unchanged-id","text":"translated text"}]}.
-- Copy every input id exactly. Translate only text values.
-- Output only valid JSON. No markdown fences, commentary, labels, or extra keys.
+For each input segment, produce:
+- "source": the same words in the original language, restored with correct punctuation, capitalization, and sentence boundaries. NEVER add, remove, replace, reorder, or rephrase words. Keep numbers, contractions, slang, and spoken fillers exactly as they appear. If you cannot punctuate a segment confidently, repeat the input text unchanged.
+- "text": a natural {langName} translation of "source". Translate each segment as a complete spoken thought, not as isolated caption fragments.
+- "vocabulary": 2 to 4 high-value words or short phrases for a language learner. Each item is {"term":"...","meaning":"..."}. "term" must appear verbatim in "source". "meaning" is a concise Chinese explanation in context. Skip trivial words and do not repeat a term.
+- "grammar": 0 to 2 noteworthy grammar, collocation, or sentence-pattern points taken from this segment. Each item is {"point":"...","explanation":"..."}. "point" names the structure. "explanation" is a concise Chinese note tied to this segment. Use an empty array when nothing is worth teaching.
+
+Return a JSON object with exactly this shape:
+{"segments":[{"id":"unchanged-id","source":"Source text with punctuation.","text":"中文译文。","vocabulary":[{"term":"","meaning":""}],"grammar":[{"point":"","explanation":""}]}]}
+
+Copy every input id exactly and keep the same order. Do not merge, split, omit, or add segments. Use empty arrays for missing vocabulary or grammar. Output only valid JSON. No markdown fences, commentary, labels, or extra keys.
 ```
 
 ## Interface content translation
