@@ -1283,7 +1283,6 @@ function renderTranscript() {
       <span class="transcript-time">${timestamp}</span>
       <span class="transcript-copy">
         <span class="transcript-text">${renderOriginalTranscriptText(displayText, group)}</span>
-        ${renderTranscriptLanguageNotes(entry)}
       </span>
     `;
 
@@ -1458,11 +1457,7 @@ function refreshTranscriptSearch({ preserveIndex = false, scroll = true } = {}) 
         {
           acceptNode(node) {
             const parent = node.parentElement;
-            if (
-              !node.nodeValue ||
-              parent?.closest("button") ||
-              parent?.closest(".transcript-language-notes")
-            ) {
+            if (!node.nodeValue || parent?.closest("button")) {
               return NodeFilter.FILTER_REJECT;
             }
             return NodeFilter.FILTER_ACCEPT;
@@ -2126,15 +2121,70 @@ async function showExplanation(selectedText) {
     });
 
     const contentDiv = document.getElementById("explanationContent");
-    if (result.success) {
-      contentDiv.innerHTML = `<div class="explain-text">${escapeHtml(result.explanation).replace(/\n\n/g, "</p><p>").replace(/\n/g, "<br>")}</div>`;
+    if (!contentDiv) return;
+    if (result?.success) {
+      contentDiv.innerHTML = renderExplanationContent(result);
     } else {
-      contentDiv.innerHTML = `<div class="explain-error">Failed to get explanation: ${escapeHtml(result.error)}</div>`;
+      contentDiv.innerHTML = `<div class="explain-error">Failed to get explanation: ${escapeHtml(result?.error || "Unknown error")}</div>`;
     }
   } catch (error) {
     const contentDiv = document.getElementById("explanationContent");
+    if (!contentDiv) return;
     contentDiv.innerHTML = `<div class="explain-error">Error: ${escapeHtml(error.message)}</div>`;
   }
+}
+
+function renderExplanationParagraph(text) {
+  return escapeHtml(text).replace(/\n\n/g, "</p><p>").replace(/\n/g, "<br>");
+}
+
+/**
+ * Renders the Explain modal body: English explanation, Chinese explanation,
+ * and optional vocabulary and grammar notes from the same request.
+ */
+function renderExplanationContent(result) {
+  const explanation =
+    typeof result?.explanation === "string" ? result.explanation.trim() : "";
+  const translation =
+    typeof result?.translation === "string" ? result.translation.trim() : "";
+  const vocabulary = normalizeExplainVocabularyList(result?.vocabulary);
+  const grammar = normalizeGrammarList(result?.grammar);
+
+  const parts = [];
+  if (explanation) {
+    parts.push(
+      `<div class="explain-text">${renderExplanationParagraph(explanation)}</div>`,
+    );
+  }
+  if (translation) {
+    parts.push(
+      `<div class="explain-translation">${renderExplanationParagraph(translation)}</div>`,
+    );
+  }
+
+  if (vocabulary.length) {
+    const items = vocabulary
+      .map(
+        (item) =>
+          `<li class="explain-notes-item"><span class="explain-notes-term">${escapeHtml(item.term)}</span><span class="explain-notes-english">${escapeHtml(item.english)}</span><span class="explain-notes-chinese">${escapeHtml(item.chinese)}</span></li>`,
+      )
+      .join("");
+    parts.push(
+      `<section class="explain-notes-group"><h3 class="explain-notes-label">Vocabulary</h3><ul class="explain-notes-list">${items}</ul></section>`,
+    );
+  }
+  if (grammar.length) {
+    const items = grammar
+      .map(
+        (item) =>
+          `<li class="explain-notes-item"><span class="explain-notes-term">${escapeHtml(item.point)}</span><span class="explain-notes-chinese">${escapeHtml(item.explanation)}</span></li>`,
+      )
+      .join("");
+    parts.push(
+      `<section class="explain-notes-group"><h3 class="explain-notes-label">Grammar</h3><ul class="explain-notes-list">${items}</ul></section>`,
+    );
+  }
+  return parts.join("");
 }
 
 /**
@@ -2820,20 +2870,22 @@ function transcriptTranslationCacheKey(segment) {
   return `${currentVideoId}:zh:semantic:${segment.id}`;
 }
 
-function normalizeVocabularyList(value) {
+function normalizeExplainVocabularyList(value) {
   if (!Array.isArray(value)) return [];
   const seen = new Set();
   const items = [];
   for (const item of value) {
     if (items.length >= 4) break;
     const term = typeof item?.term === "string" ? item.term.trim() : "";
-    const meaning =
-      typeof item?.meaning === "string" ? item.meaning.trim() : "";
-    if (!term || !meaning) continue;
+    const english =
+      typeof item?.english === "string" ? item.english.trim() : "";
+    const chinese =
+      typeof item?.chinese === "string" ? item.chinese.trim() : "";
+    if (!term || !english || !chinese) continue;
     const key = term.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    items.push({ term, meaning });
+    items.push({ term, english, chinese });
   }
   return items;
 }
@@ -2854,20 +2906,20 @@ function normalizeGrammarList(value) {
 
 /**
  * Normalizes a stored transcript translation. Older cache entries held a plain
- * Chinese string; they are upgraded to the structured shape with no notes.
+ * Chinese string; they are upgraded to the structured shape. Older entries may
+ * also carry inline vocabulary and grammar, which are ignored now that those
+ * notes are requested only on demand.
  */
 function normalizeTranscriptCacheEntry(value) {
   if (typeof value === "string") {
-    return { source: "", translation: value, vocabulary: [], grammar: [] };
+    return { source: "", translation: value };
   }
   if (!value || typeof value !== "object") {
-    return { source: "", translation: "", vocabulary: [], grammar: [] };
+    return { source: "", translation: "" };
   }
   return {
     source: typeof value.source === "string" ? value.source : "",
     translation: typeof value.translation === "string" ? value.translation : "",
-    vocabulary: normalizeVocabularyList(value.vocabulary),
-    grammar: normalizeGrammarList(value.grammar),
   };
 }
 
@@ -2943,30 +2995,6 @@ async function handleDisplayLanguageModeChange(mode) {
   }
 }
 
-function renderTranscriptLanguageNotes(entry) {
-  const normalized = normalizeTranscriptCacheEntry(entry);
-  const vocabulary = normalized.vocabulary
-    .map(
-      (item) =>
-        `<span class="transcript-vocab-item"><span class="transcript-vocab-term">${escapeHtml(item.term)}</span><span class="transcript-vocab-meaning">${escapeHtml(item.meaning)}</span></span>`,
-    )
-    .join("");
-  const grammar = normalized.grammar
-    .map(
-      (item) =>
-        `<span class="transcript-grammar-item"><span class="transcript-grammar-point">${escapeHtml(item.point)}</span><span class="transcript-grammar-explanation">${escapeHtml(item.explanation)}</span></span>`,
-    )
-    .join("");
-  if (!vocabulary && !grammar) return "";
-  const vocabularyGroup = vocabulary
-    ? `<span class="transcript-note-group"><span class="transcript-note-label">Vocabulary</span>${vocabulary}</span>`
-    : "";
-  const grammarGroup = grammar
-    ? `<span class="transcript-note-group"><span class="transcript-note-label">Grammar</span>${grammar}</span>`
-    : "";
-  return `<span class="transcript-language-notes">${vocabularyGroup}${grammarGroup}</span>`;
-}
-
 function renderTranscriptSegmentContent(segment, mode, cached, error) {
   const entry = normalizeTranscriptCacheEntry(cached);
   const original = renderOriginalTranscriptText(
@@ -2982,13 +3010,12 @@ function renderTranscriptSegmentContent(segment, mode, cached, error) {
   } else {
     translationHtml = "Waiting for translation…";
   }
-  const notesHtml = renderTranscriptLanguageNotes(entry);
 
   if (mode === "bilingual") {
-    return `<span class="transcript-copy"><span class="transcript-original">${original}</span><span class="transcript-translation ${translated ? "" : error ? "translation-error" : "translation-pending"}">${translationHtml}</span>${notesHtml}</span>`;
+    return `<span class="transcript-copy"><span class="transcript-original">${original}</span><span class="transcript-translation ${translated ? "" : error ? "translation-error" : "translation-pending"}">${translationHtml}</span></span>`;
   }
 
-  return `<span class="transcript-copy"><span class="transcript-translation ${translated ? "" : error ? "translation-error" : "translation-pending"}">${translationHtml}</span>${notesHtml}</span>`;
+  return `<span class="transcript-copy"><span class="transcript-translation ${translated ? "" : error ? "translation-error" : "translation-pending"}">${translationHtml}</span></span>`;
 }
 
 function renderTranscriptModeRows(segments, mode) {
@@ -3042,8 +3069,6 @@ function alignTranslatedSegmentBatch(sourceSegments, responseSegments) {
       byId.set(item.id, {
         text: typeof item.text === "string" ? item.text.trim() : "",
         source: typeof item.source === "string" ? item.source.trim() : "",
-        vocabulary: normalizeVocabularyList(item.vocabulary),
-        grammar: normalizeGrammarList(item.grammar),
       });
     });
   }
@@ -3055,8 +3080,6 @@ function alignTranslatedSegmentBatch(sourceSegments, responseSegments) {
       id: segment.id,
       text,
       source: item?.source || "",
-      vocabulary: item?.vocabulary || [],
-      grammar: item?.grammar || [],
       error: text ? "" : "Translation unavailable.",
     };
   });
@@ -3072,8 +3095,6 @@ function updateTranslatedRow(segment, index, alignedItem, generation) {
   const entry = {
     source: alignedItem.source || "",
     translation: alignedItem.text || "",
-    vocabulary: alignedItem.vocabulary || [],
-    grammar: alignedItem.grammar || [],
   };
   if (entry.translation || entry.source) {
     setTranscriptCacheEntry(segment, entry);
@@ -3283,7 +3304,7 @@ globalThis.__YTD_TRANSCRIPT_TESTING__ = {
   getNavigationUrl,
   renderSubtitleInlineMarkup,
   renderTranscriptSegmentContent,
-  renderTranscriptLanguageNotes,
+  renderExplanationContent,
   normalizeTranscriptCacheEntry,
   transcriptSourceForDisplay,
   buildWordTimings,

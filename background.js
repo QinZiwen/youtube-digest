@@ -1446,12 +1446,25 @@ async function handleDeleteNote(noteId) {
   }
 }
 
+/**
+ * Explains selected transcript text and returns the key vocabulary and grammar
+ * notes in the same request. Translation never requests notes, so this remains
+ * an on-demand action.
+ */
 async function handleExplainSelection(
   selectedText,
   transcriptContext,
   videoTitle,
 ) {
   try {
+    const text = typeof selectedText === "string" ? selectedText.trim() : "";
+    if (!text) {
+      return { success: false, error: "No selected text" };
+    }
+    if (text.length > 4000) {
+      return { success: false, error: "Selected text is too long" };
+    }
+
     const settings = await getSettings();
     if (!settings.aiApiKey) {
       return {
@@ -1463,8 +1476,11 @@ async function handleExplainSelection(
 
     const variables = {
       videoTitle: videoTitle || "Unknown",
-      selectedText,
-      transcriptContext: transcriptContext || "None",
+      selectedText: text,
+      transcriptContext:
+        typeof transcriptContext === "string" && transcriptContext.trim()
+          ? transcriptContext
+          : "None",
     };
     const systemPrompt = await loadPromptSection(
       "explain.md",
@@ -1477,18 +1493,45 @@ async function handleExplainSelection(
       variables,
     );
 
-    debugLog("[YouTube Digest] Requesting selection explanation");
-    const { text: explanation } = await requestAiCompletion({
-      maxTokens: 1024,
+    const requestOptions = {
+      temperature: 0.2,
+      maxTokens: 1200,
+      responseFormat: { type: "json_object" },
       messages: [
         { role: "system", content: systemPrompt },
         { role: "user", content: userPrompt },
       ],
-    });
+    };
+
+    debugLog("[YouTube Digest] Requesting bilingual selection explanation");
+    let response;
+    try {
+      response = await requestAiCompletion(requestOptions);
+    } catch (error) {
+      // JSON mode can rarely return an empty content string; retry once.
+      if (error.code !== "EMPTY_AI_RESPONSE") throw error;
+      response = await requestAiCompletion({
+        ...requestOptions,
+        responseFormat: undefined,
+      });
+    }
+
+    const parsed = parseLooseJson(response.text);
+    const explanation =
+      typeof parsed?.explanation === "string" ? parsed.explanation.trim() : "";
+    if (!explanation) {
+      return { success: false, error: "Explain returned no explanation" };
+    }
 
     return {
       success: true,
-      explanation: explanation.trim(),
+      explanation,
+      translation:
+        typeof parsed?.translation === "string"
+          ? parsed.translation.trim()
+          : "",
+      vocabulary: normalizeExplainVocabulary(parsed?.vocabulary),
+      grammar: normalizeGrammarItems(parsed?.grammar),
     };
   } catch (error) {
     console.error("Explain selection error:", error);
@@ -1582,20 +1625,31 @@ function sanitizePunctuatedSource(candidateSource, originalText) {
   return source === originalText ? "" : source;
 }
 
-function normalizeVocabularyItems(value) {
+function normalizeExplainVocabulary(value) {
   if (!Array.isArray(value)) return [];
   const seen = new Set();
   const items = [];
   for (const item of value) {
     if (items.length >= 4) break;
     const term = typeof item?.term === "string" ? item.term.trim() : "";
-    const meaning =
-      typeof item?.meaning === "string" ? item.meaning.trim() : "";
-    if (!term || !meaning || term.length > 64 || meaning.length > 200) continue;
+    const english =
+      typeof item?.english === "string" ? item.english.trim() : "";
+    const chinese =
+      typeof item?.chinese === "string" ? item.chinese.trim() : "";
+    if (
+      !term ||
+      !english ||
+      !chinese ||
+      term.length > 64 ||
+      english.length > 200 ||
+      chinese.length > 200
+    ) {
+      continue;
+    }
     const key = term.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    items.push({ term, meaning });
+    items.push({ term, english, chinese });
   }
   return items;
 }
@@ -1624,13 +1678,13 @@ function normalizeGrammarItems(value) {
 /**
  * Aligns untrusted model output by exact stable ID. Missing, duplicated,
  * unknown, empty, or clearly non-Chinese values become explicit row errors.
- * Transcript batches additionally carry punctuation, vocabulary, and grammar;
- * interface batches keep the original { id, text, error } shape.
+ * Transcript batches additionally carry the punctuated source; grammar and
+ * vocabulary are requested separately, only when the learner asks for them.
  */
 function normalizeTranslatedSegmentBatch(
   parsed,
   sourceSegments,
-  { languageNotes = false } = {},
+  { includeSource = false } = {},
 ) {
   const candidates = Array.isArray(parsed?.segments) ? parsed.segments : [];
   const sourceById = new Map(sourceSegments.map((segment) => [segment.id, segment]));
@@ -1656,10 +1710,8 @@ function normalizeTranslatedSegmentBatch(
         ? ""
         : "Missing or invalid Chinese translation",
     };
-    if (languageNotes) {
+    if (includeSource) {
       entry.source = sanitizePunctuatedSource(candidate.source, source.text);
-      entry.vocabulary = normalizeVocabularyItems(candidate.vocabulary);
-      entry.grammar = normalizeGrammarItems(candidate.grammar);
     }
     byId.set(candidate.id, entry);
   });
@@ -1668,7 +1720,7 @@ function normalizeTranslatedSegmentBatch(
     segments: sourceSegments.map((source) => {
       const entry = byId.get(source.id);
       if (entry) return { id: source.id, ...entry };
-      if (!languageNotes) {
+      if (!includeSource) {
         return {
           id: source.id,
           text: "",
@@ -1679,8 +1731,6 @@ function normalizeTranslatedSegmentBatch(
         id: source.id,
         text: "",
         source: "",
-        vocabulary: [],
-        grammar: [],
         error: "Missing or invalid Chinese translation",
       };
     }),
@@ -1737,8 +1787,8 @@ async function handleTranslateContent(
       },
     );
     const userContent = JSON.stringify({ segments: sourceSegments });
-    // Transcript batches also return the punctuated source, vocabulary, and
-    // grammar notes, so they need a larger output budget than interface copy.
+    // Transcript batches also return the punctuated source, so they need a
+    // larger output budget than interface copy.
     const translationOptions = {
       temperature: 0.2,
       maxTokens: isTranscriptBatch ? 3072 : 1536,
@@ -1762,7 +1812,7 @@ async function handleTranslateContent(
 
     const parsed = parseLooseJson(result.text);
     const aligned = normalizeTranslatedSegmentBatch(parsed, sourceSegments, {
-      languageNotes: isTranscriptBatch,
+      includeSource: isTranscriptBatch,
     });
     if (!aligned.segments.some((segment) => segment.text)) {
       return {
@@ -1823,6 +1873,7 @@ globalThis.__YTD_TRANSLATION_TESTING__ = {
   sourceContentSignature,
   sanitizePunctuatedSource,
   handleSaveNote,
+  handleExplainSelection,
   handleTranslateContent,
   closePanelForTab,
   updatePanelForTab,

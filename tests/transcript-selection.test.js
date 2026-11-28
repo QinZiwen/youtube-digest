@@ -65,6 +65,11 @@ test("the selection toolbar preserves selection and contains pointer events", ()
   );
 });
 
+test("transcript rendering no longer references removed inline notes", () => {
+  assert.doesNotMatch(source, /renderTranscriptLanguageNotes/);
+  assert.doesNotMatch(source, /transcript-language-notes/);
+});
+
 test("leaving Transcript dismisses its selection actions", () => {
   assert.match(
     source,

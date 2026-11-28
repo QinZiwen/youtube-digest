@@ -50,7 +50,7 @@ The side panel and content script never call providers directly; they send `chro
 
 ### Prompts
 
-Prompt text lives in `prompts/*.md` as `## Heading` sections each wrapping a fenced code block. `background.js` `loadPromptSection(fileName, heading, variables)` fetches the file, extracts the requested section's first fenced block, and substitutes `{var}` placeholders. Cached in memory. The `Transcript batch translation` section returns four fields per segment: `source` (punctuated original, word-for-word), `text` (Chinese translation), `vocabulary`, and `grammar`. A `source` whose letters/digits differ from the input is discarded by `sanitizePunctuatedSource` so the model cannot rewrite the transcript. **Any new prompt file must be added to `public_allowlist` (and usually `required_public_files`) in `scripts/check-release.sh`,** because the release check validates every `loadPromptSection(...)` reference.
+Prompt text lives in `prompts/*.md` as `## Heading` sections each wrapping a fenced code block. `background.js` `loadPromptSection(fileName, heading, variables)` fetches the file, extracts the requested section's first fenced block, and substitutes `{var}` placeholders. Cached in memory. The `Transcript batch translation` section returns only `source` (punctuated original, word-for-word) and `text` (Chinese translation). A `source` whose letters/digits differ from the input is discarded by `sanitizePunctuatedSource` so the model cannot rewrite the transcript. `prompts/explain.md` returns one JSON object with `explanation` (English), `translation` (Chinese), `vocabulary` (`term` / `english` / `chinese`), and `grammar`, so selecting **Explain** shows bilingual explanations and learning notes from a single request. **Any new prompt file must be added to `public_allowlist` (and usually `required_public_files`) in `scripts/check-release.sh`,** because the release check validates every `loadPromptSection(...)` reference.
 
 ### Local storage
 
@@ -62,7 +62,7 @@ All client-side state is in `chrome.storage.local`:
 - `ytd_transcript_view_state` - transcript scroll position per video.
 - `ytd_options_language` - Settings page UI language.
 
-Translation is lazy and batched (`TRANSLATION_BATCH_SIZE = 3` segments per message) and cached, so partial translation costs less. The transcript cache entry for a segment is `{ source, translation, vocabulary, grammar }`: `source` is DeepSeek's punctuated version of the caption (empty when it equals the raw text), and `vocabulary` / `grammar` are per-segment learning notes. Older cache entries that stored a plain string are upgraded by `normalizeTranscriptCacheEntry`. The bilingual view (default) triggers these requests; Original never makes a request and only shows punctuation already present in the cache.
+Translation is lazy and batched (`TRANSLATION_BATCH_SIZE = 3` segments per message) and cached, so partial translation costs less. The transcript cache entry for a segment is `{ source, translation }`: `source` is DeepSeek's punctuated version of the caption (empty when it equals the raw text). Older cache entries that stored a plain string are upgraded by `normalizeTranscriptCacheEntry`; older vocabulary and grammar fields are ignored. Vocabulary and grammar notes are not stored per segment; the **Explain** action returns them on demand with the selected text's bilingual explanation. The bilingual view (default) triggers these requests; Original never makes a request and only shows punctuation already present in the cache.
 
 ## Testing
 

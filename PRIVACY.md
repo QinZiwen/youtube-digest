@@ -13,7 +13,8 @@ Depending on the feature you use, YouTube Digest handles:
 - video metadata such as title, channel, description, and duration;
 - text you select in the transcript and nearby transcript context;
 - transcript context around a timestamped note;
-- transcript segments translated in the default bilingual view, including the restored punctuation and the vocabulary and grammar notes generated for each segment;
+- transcript segments translated in the default bilingual view, including the restored punctuation;
+- selected transcript text and nearby context when you request an explanation;
 - notes you save;
 - Supadata and DeepSeek configuration, including API keys; and
 - cached transcript, digest, and translation results.
@@ -29,10 +30,11 @@ YouTube Digest sends the canonical YouTube video URL to `https://api.supadata.ai
 The published version sends AI feature content to DeepSeek V4 Flash at `https://api.deepseek.com`:
 
 - transcript plus relevant title, channel, description, or duration for an overview;
-- selected text plus nearby transcript context for an explanation;
+- selected text plus nearby transcript context for an explanation, which also
+  returns vocabulary and grammar notes;
 - small semantic transcript batches for the default bilingual view, which return
-  restored punctuation, a Chinese translation, and per-segment vocabulary and
-  grammar notes, or requested overview or explanation content;
+  restored punctuation and a Chinese translation, or requested overview or
+  explanation content;
 - nearby transcript context and video metadata when polishing a saved note.
 
 The endpoint and `deepseek-v4-flash` model are fixed in the published Settings page. You provide one DeepSeek API key. To use another provider or model, you must adapt your own local source copy and its permissions. The Settings page provides a coding-agent prompt for that purpose and warns you never to include an API key in the prompt or chat.
