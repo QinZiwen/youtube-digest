@@ -1,11 +1,27 @@
 # YouTube Digest
 
+## What's new since v1.2.0 （origin version）
+
+This build adds a sharper focus on listening and reading on top of the v1.2.0 release:
+
+- New videos open in the bilingual view by default. DeepSeek restores the punctuation native captions omit and returns a Chinese translation for each segment, and only the segments you scroll into view are translated.
+- Explain selected transcript text in one request: an English explanation, its Chinese translation, and key vocabulary and grammar, without separate language passes.
+- Follow English playback with karaoke-style word highlighting in the Original and bilingual views. Each word in the active line lights up as it is spoken, using sub-second caption timing.
+- Right-click a transcript row to explain its text or save it as a timestamped note. A selection inside the row takes priority; otherwise the whole line is used.
+- A refreshed green accent and matching icons across the side panel, Settings page, and YouTube buttons.
+
+---
+
+## Introduction
+
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 Turn every YouTube video into a resource for deep learning. YouTube Digest brings transcripts, bilingual translation, AI overviews, explanations, and timestamped notes into one Chrome side panel, so you can study ideas and language without losing your place.
 
 - Turn captions into a readable, searchable learning resource.
 - Learn languages with the original transcript, a Simplified Chinese translation, or an aligned bilingual view.
+- Follow English playback: in the Original and bilingual views, the current transcript line highlights each word as it is spoken.
+- Right-click a transcript line to explain it or save it as a timestamped note.
 - Build understanding with an AI overview, chapters, key quotes, and selected-text explanations.
 - Navigate long videos by clicking timestamps in the transcript, overview, or notes.
 - Save polished timestamped notes for later study.
@@ -18,10 +34,8 @@ YouTube Digest is a bring-your-own-key project installed locally from GitHub. It
 ## New in v1.2.0
 
 - Search transcript words or phrases and move through every match.
-- Use one Original, Chinese, or bilingual setting across Transcript, Overview, and Notes. New videos open in bilingual and translate only the segments you scroll into view.
-- Read punctuation-restored English and a Chinese translation. DeepSeek restores the punctuation that native captions omit and translates each segment in one request, without spending tokens on notes you did not ask for.
+- Use one Original, Chinese, or bilingual setting across Transcript, Overview, and Notes.
 - Translate visible Overview and Notes content progressively in small cached batches.
-- Explain selected transcript text with an English explanation, a Chinese explanation, and key vocabulary and grammar in one request, or save it directly as a timestamped note.
 - Keep your transcript position across navigation, with the panel closing automatically outside YouTube video pages.
 
 ## Install with your coding agent
@@ -103,9 +117,10 @@ Keys and settings are stored in Chrome's local extension storage on your device.
 1. Open a standard YouTube watch page with captions.
 2. Click the YouTube Digest extension icon to open the side panel.
 3. Read the timestamped transcript, or choose **Original**, **中文**, or **双语**. The bilingual view shows DeepSeek-restored punctuation and a Chinese translation for each segment as you scroll.
-4. Open **Overview** when you want AI-generated chapters and key quotes.
-5. Select transcript text when you want an English and Chinese explanation with key vocabulary and grammar.
-6. Save a note from the player or a key quote, then revisit it from **Notes**.
+4. Play an English video to see the current line's words highlight one by one as they are spoken.
+5. Open **Overview** when you want AI-generated chapters and key quotes.
+6. Select transcript text for an English and Chinese explanation with key vocabulary and grammar, or right-click a transcript row to explain the whole line or save it as a note.
+7. Save a note from the player or a key quote, then revisit it from **Notes**.
 
 Translation is lazy and cached. Opening a video in bilingual translates the visible segments first, and scrolling translates more, so DeepSeek output tokens grow only with how much you read.
 
@@ -115,6 +130,8 @@ Translation is lazy and cached. Opening a video in bilingual translates the visi
 - Standard `youtube.com/watch` video pages.
 - Native subtitle tracks returned by Supadata. YouTube Digest prefers English when available, but may show another native language.
 - Original, Simplified Chinese, and aligned bilingual transcript views, with DeepSeek-restored punctuation in the translated views.
+- Karaoke-style word highlighting that follows English playback in the Original and bilingual views.
+- Right-click row actions for explaining or saving a transcript line as a timestamped note.
 - AI overviews, selected-text explanations with bilingual notes, translation, and automatic note polishing.
 - Local notes and a local cache for recent transcript and digest results.
 - DeepSeek V4 Flash for all published AI features. Other providers require a local code adaptation and are not supported by this published version.
