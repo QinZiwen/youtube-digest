@@ -116,11 +116,17 @@ let lastTranscriptScrollTop = 0;
 // TRANSCRIPT GROUPING
 // ============================================================
 
+// One completed sentence per transcript row. minChars is effectively disabled
+// so short sentences are never merged into the next one. Captions without any
+// sentence punctuation fall back to the smaller unpunctuated caps below so a
+// row still reads like a line of speech instead of a paragraph.
 const TRANSCRIPT_SEGMENT_LIMITS = Object.freeze({
-  minChars: 60,
+  minChars: 1,
   idealChars: 180,
   maxChars: 320,
   maxSeconds: 20,
+  unpunctuatedMaxChars: 120,
+  unpunctuatedMaxSeconds: 8,
 });
 
 function normalizeCaptionText(text) {
@@ -165,9 +171,11 @@ function splitOversizedThought(text, maxChars) {
 
 /**
  * Reconstructs complete sentences across raw caption boundaries. Each segment
- * keeps the timestamp of the first caption that contributed text. Character
- * and time limits prevent a malformed Supadata entry from becoming one giant
- * row while punctuation remains the preferred boundary.
+ * keeps the timestamp of the first caption that contributed text. A finished
+ * sentence always ends a row; character and time limits only split a sentence
+ * that is itself oversized. Punctuation-free captions use the smaller
+ * unpunctuated caps so they still read as line-sized rows instead of
+ * paragraphs.
  */
 function groupTranscriptEntries(entries, limits = TRANSCRIPT_SEGMENT_LIMITS) {
   if (!Array.isArray(entries) || entries.length === 0) return [];
@@ -181,13 +189,18 @@ function groupTranscriptEntries(entries, limits = TRANSCRIPT_SEGMENT_LIMITS) {
     const sentenceParts =
       text.match(/[^.!?;:,。！？；：，]+(?:[.!?;:,。！？；：，]+["')\]”’）】」』]*|$)/g) ||
       [text];
+    // Punctuation-free captions cannot form sentences, so split them at the
+    // smaller unpunctuated cap instead of the full segment cap.
+    const oversizedLimit = /[.!?。！？…]/.test(text)
+      ? limits.maxChars
+      : limits.unpunctuatedMaxChars || limits.maxChars;
     const firstPieceIndex = pieces.length;
     let consumedChars = 0;
 
     sentenceParts.forEach((sentencePart) => {
       const cleanPart = normalizeCaptionText(sentencePart);
       if (!cleanPart) return;
-      const oversizedParts = splitOversizedThought(cleanPart, limits.maxChars);
+      const oversizedParts = splitOversizedThought(cleanPart, oversizedLimit);
       oversizedParts.forEach((part, partIndex) => {
         const startRatio = text.length
           ? Math.min(1, consumedChars / text.length)
@@ -248,6 +261,11 @@ function groupTranscriptEntries(entries, limits = TRANSCRIPT_SEGMENT_LIMITS) {
     });
     current.text = normalizeCaptionText(`${current.text} ${piece.text}`);
     const elapsed = Math.max(0, piece.start - current.start);
+    const hasSentencePunctuation = /[.!?。！？…]/.test(current.text);
+    const unpunctuatedChars =
+      limits.unpunctuatedMaxChars || limits.maxChars;
+    const unpunctuatedSeconds =
+      limits.unpunctuatedMaxSeconds || limits.maxSeconds;
     const comfortablySized = current.text.length >= limits.minChars;
     const reachedIdeal = current.text.length >= limits.idealChars;
     const atNaturalBoundary =
@@ -259,6 +277,10 @@ function groupTranscriptEntries(entries, limits = TRANSCRIPT_SEGMENT_LIMITS) {
     const reachedGuardrail =
       atNaturalBoundary &&
       (current.text.length >= limits.maxChars || elapsed >= limits.maxSeconds);
+    const reachedUnpunctuatedCap =
+      !hasSentencePunctuation &&
+      (current.text.length >= unpunctuatedChars ||
+        elapsed >= unpunctuatedSeconds);
     const reachedHardGuardrail =
       current.text.length >= Math.round(limits.maxChars * 1.2) ||
       elapsed >= limits.maxSeconds + 5;
@@ -267,6 +289,7 @@ function groupTranscriptEntries(entries, limits = TRANSCRIPT_SEGMENT_LIMITS) {
       (atNaturalBoundary && (comfortablySized || elapsed >= 8)) ||
       (atNaturalBoundary && reachedIdeal) ||
       reachedGuardrail ||
+      reachedUnpunctuatedCap ||
       reachedHardGuardrail
     ) {
       flush();

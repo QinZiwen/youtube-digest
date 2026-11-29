@@ -386,6 +386,31 @@ test("Chinese sentence and clause punctuation creates semantic guardrails", () =
   assert.equal(segments[1].text, "这是第二个想法，也应该保持语义完整！");
 });
 
+test("default segmentation puts one sentence on each row", () => {
+  const { groupTranscriptEntries } = loadSidepanelHelpers();
+  const segments = groupTranscriptEntries([
+    { start: 0, duration: 2, text: "Short one." },
+    { start: 2, duration: 2, text: "Short two." },
+    { start: 4, duration: 2, text: "A third sentence." },
+  ]);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(segments.map((segment) => segment.text))),
+    ["Short one.", "Short two.", "A third sentence."],
+  );
+});
+
+test("punctuation-free captions stay line-sized instead of merging", () => {
+  const { groupTranscriptEntries } = loadSidepanelHelpers();
+  const entries = Array.from({ length: 12 }, (_, index) => ({
+    start: index,
+    duration: 1,
+    text: `word${index} alpha bravo charlie delta echo foxtrot`,
+  }));
+  const segments = groupTranscriptEntries(entries);
+  assert.ok(segments.length >= 3);
+  assert.ok(segments.every((segment) => segment.text.length <= 192));
+});
+
 test("structured translation batches align by stable ID and expose missing fallback", () => {
   const sidepanel = loadSidepanelHelpers();
   const background = loadBackgroundHelpers();

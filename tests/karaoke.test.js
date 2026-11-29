@@ -70,11 +70,15 @@ test("grouped segments expose cue-level end and piece timing", () => {
     { start: 10, duration: 4, text: "Hello world. Next line." },
   ]);
 
-  assert.equal(segments.length, 1);
+  assert.equal(segments.length, 2);
+  assert.equal(segments[0].text, "Hello world.");
   assert.equal(segments[0].start, 10);
-  assert.equal(segments[0].end, 14);
-  assert.equal(segments[0].pieces.length, 2);
-  assert.equal(segments[0].pieces[1].end, 14);
+  assert.equal(segments[0].pieces.length, 1);
+  assert.equal(segments[1].text, "Next line.");
+  assert.equal(segments[1].start, segments[0].end);
+  assert.equal(segments[1].end, 14);
+  assert.equal(segments[1].pieces.length, 1);
+  assert.equal(segments[1].pieces[0].end, 14);
 });
 
 test("word timings follow caption pieces and stay monotonic", () => {
