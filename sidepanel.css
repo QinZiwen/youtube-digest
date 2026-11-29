@@ -892,9 +892,11 @@ body {
   font-weight: 600;
 }
 
-/* Karaoke word sync for the English original text only. */
+/* Karaoke word sync for the English original text only. Every word stays bold;
+   only the color distinguishes upcoming, spoken, and current. */
 .transcript-entry.active-playback .karaoke-word {
   color: var(--text-secondary);
+  font-weight: 600;
   transition: color 120ms linear;
 }
 
@@ -904,7 +906,6 @@ body {
 
 .transcript-entry.active-playback .karaoke-word.karaoke-current {
   color: var(--accent);
-  font-weight: 600;
 }
 
 @media (prefers-reduced-motion: reduce) {
