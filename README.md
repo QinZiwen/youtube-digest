@@ -8,7 +8,7 @@ This build adds a sharper focus on listening and reading on top of the v1.2.0 re
 - Explain selected transcript text in one request: an English explanation, its Chinese translation, and key vocabulary and grammar, without separate language passes.
 - Follow English playback with karaoke-style word highlighting in the Original and bilingual views. Each word in the active line lights up as it is spoken, using sub-second caption timing.
 - Right-click a transcript row to explain its text or save it as a timestamped note. A selection inside the row takes priority; otherwise the whole line is used.
-- Optional on-video subtitles. Turn on **On-video subtitles** in Settings while the side panel stays open on Transcript, and the row the panel currently highlights is mirrored onto the player with the same English and Chinese lines. It adds no extra AI requests. Turn off YouTube's own captions to avoid overlapping text.
+- Optional on-video subtitles. Turn on **On-video subtitles** in Settings while the side panel stays open on Transcript, and the row the panel currently highlights is mirrored onto the player with the same English and Chinese lines, including the word-level highlight for the word being spoken. It adds no extra AI requests. Turn off YouTube's own captions to avoid overlapping text.
 - A refreshed green accent and matching icons across the side panel, Settings page, and YouTube buttons.
 
 ---

@@ -766,9 +766,11 @@ function ensureSubtitleOverlay(player) {
   overlay.style.cssText = `
     position: absolute;
     left: 50%;
-    bottom: clamp(64px, 12%, 132px);
+    bottom: clamp(60px, 5%, 70px);
     transform: translateX(-50%);
-    max-width: 78%;
+    box-sizing: border-box;
+    width: max-content;
+    max-width: 95%;
     padding: 5px 14px;
     border-radius: 10px;
     background: rgba(8, 8, 8, 0.74);
@@ -818,6 +820,59 @@ function hideVideoSubtitle() {
   overlay._ytdTranslation.textContent = "";
 }
 
+function hasSubtitleWordChars(token) {
+  return /[A-Za-z0-9À-ɏ]/.test(token);
+}
+
+/**
+ * Draws the original line with the panel's karaoke state. Words before the
+ * current one stay white, the spoken word turns green, and upcoming words are
+ * dimmed. Without a word index the line is rendered as plain text.
+ */
+function renderSubtitleOriginalLine(lineEl, text, wordIndex) {
+  lineEl.textContent = "";
+  if (!text) return;
+
+  const highlight = Number.isInteger(wordIndex) ? wordIndex : -1;
+  if (highlight < 0) {
+    lineEl.textContent = text;
+    return;
+  }
+
+  let word = 0;
+  let last = 0;
+  const matcher = /[^\s<]+/g;
+  let match;
+  while ((match = matcher.exec(text))) {
+    if (match.index > last) {
+      lineEl.appendChild(
+        document.createTextNode(text.slice(last, match.index)),
+      );
+    }
+
+    const token = match[0];
+    if (hasSubtitleWordChars(token)) {
+      const span = document.createElement("span");
+      span.textContent = token;
+      span.style.transition = "color 120ms linear";
+      if (word === highlight) {
+        span.style.color = "#8ee000";
+      } else if (word > highlight) {
+        span.style.color = "rgba(255, 255, 255, 0.72)";
+      }
+      lineEl.appendChild(span);
+      word += 1;
+    } else {
+      lineEl.appendChild(document.createTextNode(token));
+    }
+    last = match.index + token.length;
+  }
+
+  if (last < text.length) {
+    lineEl.appendChild(document.createTextNode(text.slice(last)));
+  }
+}
+
 /**
  * Renders the side panel's currently highlighted row. Every message refreshes
  * the hide timer; when the panel closes, stops tracking, or changes tabs, the
@@ -842,7 +897,11 @@ function showVideoSubtitle(message) {
   if (ytdSubtitleOverlayTimer) clearTimeout(ytdSubtitleOverlayTimer);
   ytdSubtitleOverlayTimer = setTimeout(hideVideoSubtitle, SUBTITLE_HIDE_AFTER_MS);
 
-  overlay._ytdOriginal.textContent = original;
+  renderSubtitleOriginalLine(
+    overlay._ytdOriginal,
+    original,
+    message?.wordIndex,
+  );
   overlay._ytdOriginal.style.display = original ? "block" : "none";
   overlay._ytdTranslation.textContent = translation;
   overlay._ytdTranslation.style.display = translation ? "block" : "none";

@@ -2667,6 +2667,16 @@ function subtitleOverlayTextFromRow(row) {
   };
 }
 
+/** Index of the word the panel is currently speaking, or -1 when no word is. */
+function activeEntryWordIndex(activeEntry) {
+  const words = activeEntry?.querySelectorAll?.(".karaoke-word") || [];
+  if (!words.length) return null;
+  for (let index = 0; index < words.length; index += 1) {
+    if (words[index].classList.contains("karaoke-current")) return index;
+  }
+  return -1;
+}
+
 /**
  * Sends the active row when it changes. A heartbeat every couple of seconds
  * keeps the content overlay alive while the video is paused; when the panel
@@ -2700,9 +2710,10 @@ function syncSubtitleOverlayFromActiveRow() {
     return;
   }
 
+  const wordIndex = activeEntryWordIndex(activeEntry);
   const key = `${currentVideoId}|${currentTranscriptMode}|${
     activeEntry.dataset.seconds || ""
-  }|${original}|${translation}`;
+  }|${original}|${translation}|${wordIndex ?? ""}`;
   const now = Date.now();
   if (
     key === lastSubtitleOverlayKey &&
@@ -2714,7 +2725,7 @@ function syncSubtitleOverlayFromActiveRow() {
   lastSubtitleOverlayKey = key;
   lastSubtitleOverlaySentAt = now;
   subtitleOverlayVisible = true;
-  void sendVideoSubtitleMessage({ original, translation });
+  void sendVideoSubtitleMessage({ original, translation, wordIndex });
 }
 
 /**

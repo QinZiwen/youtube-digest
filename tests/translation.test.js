@@ -1199,3 +1199,53 @@ test("subtitle mirror lines follow the panel language mode", () => {
   assert.equal(markup.original, "Hello world");
   assert.equal(markup.translation, "你好 世界");
 });
+
+test("the subtitle mirror carries the panel's karaoke word index", async () => {
+  const sent = [];
+  const words = [
+    { classList: { contains: (name) => name === "karaoke-sung" } },
+    { classList: { contains: (name) => name === "karaoke-current" } },
+    { classList: { contains: () => false } },
+  ];
+  const row = {
+    dataset: { seconds: "10" },
+    querySelector(selector) {
+      if (selector === ".transcript-original") {
+        return {
+          textContent: "one two three",
+          classList: { contains: () => false },
+        };
+      }
+      if (selector === ".transcript-text") return null;
+      if (selector === ".transcript-translation") {
+        return {
+          textContent: "一 二 三",
+          classList: { contains: () => false },
+        };
+      }
+      return null;
+    },
+    querySelectorAll(selector) {
+      return selector === ".karaoke-word" ? words : [];
+    },
+  };
+
+  const helpers = loadSidepanelHelpers({
+    storageSeed: { ytd_settings: { subtitleOverlayEnabled: true } },
+    sendMessage: async (message) => {
+      sent.push(message);
+      return { success: true };
+    },
+    querySelector: (selector) =>
+      selector === "#transcriptList .transcript-entry.active-playback"
+        ? row
+        : null,
+  });
+
+  await helpers.loadSubtitleOverlayPreference();
+  helpers.syncSubtitleOverlayFromActiveRow();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].payload.wordIndex, 1);
+});
