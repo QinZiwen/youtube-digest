@@ -8,6 +8,7 @@ This build adds a sharper focus on listening and reading on top of the v1.2.0 re
 - Explain selected transcript text in one request: an English explanation, its Chinese translation, and key vocabulary and grammar, without separate language passes.
 - Follow English playback with karaoke-style word highlighting in the Original and bilingual views. Each word in the active line lights up as it is spoken, using sub-second caption timing.
 - Right-click a transcript row to explain its text or save it as a timestamped note. A selection inside the row takes priority; otherwise the whole line is used.
+- Optional on-video subtitles. Turn on **On-video subtitles** in Settings while the side panel stays open on Transcript, and the row the panel currently highlights is mirrored onto the player with the same English and Chinese lines. It adds no extra AI requests. Turn off YouTube's own captions to avoid overlapping text.
 - A refreshed green accent and matching icons across the side panel, Settings page, and YouTube buttons.
 
 ---
@@ -131,6 +132,7 @@ Translation is lazy and cached. Opening a video in bilingual translates the visi
 - Native subtitle tracks returned by Supadata. YouTube Digest prefers English when available, but may show another native language.
 - Original, Simplified Chinese, and aligned bilingual transcript views, with DeepSeek-restored punctuation in the translated views.
 - Karaoke-style word highlighting that follows English playback in the Original and bilingual views.
+- Optional on-video subtitles that mirror the row currently highlighted in the Transcript tab. The side panel must stay open on Transcript while you watch.
 - Right-click row actions for explaining or saving a transcript line as a timestamped note.
 - AI overviews, selected-text explanations with bilingual notes, translation, and automatic note polishing.
 - Local notes and a local cache for recent transcript and digest results.

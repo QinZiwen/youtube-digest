@@ -12,6 +12,7 @@ var YTD_SETTINGS = (() => {
     aiBaseUrl: "https://api.deepseek.com",
     aiModel: "deepseek-v4-flash",
     supadataApiKey: "",
+    subtitleOverlayEnabled: false,
   });
 
   function isLegacyCustom(input) {
@@ -32,6 +33,7 @@ var YTD_SETTINGS = (() => {
         typeof input.supadataApiKey === "string"
           ? input.supadataApiKey.trim()
           : "",
+      subtitleOverlayEnabled: input.subtitleOverlayEnabled === true,
     };
   }
 

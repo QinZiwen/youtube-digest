@@ -157,7 +157,16 @@ function createHarness() {
           return { success: true };
         },
       },
+      storage: {
+        local: {
+          async get() {
+            return {};
+          },
+        },
+        onChanged: { addListener() {} },
+      },
     },
+    URLSearchParams,
     MutationObserver: class {
       constructor(callback) {
         this.callback = callback;

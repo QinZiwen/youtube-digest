@@ -117,6 +117,27 @@
           </div>
         </section>
 
+        <section class="card">
+          <h2 data-i18n="onVideoSubtitles">On-video subtitles</h2>
+          <label class="toggle-row" for="subtitleOverlayEnabled">
+            <input
+              id="subtitleOverlayEnabled"
+              name="subtitleOverlayEnabled"
+              type="checkbox"
+            />
+            <span data-i18n="subtitleOverlayLabel"
+              >Show the highlighted transcript row on the video</span
+            >
+          </label>
+          <p class="help" data-i18n="subtitleOverlayHelp">
+            Mirrors the row currently highlighted in the Transcript tab onto
+            the video, using the same English and Chinese lines the panel
+            shows. Keep the Digest side panel open on Transcript while you
+            watch. It adds no extra AI requests. Turn off YouTube's own
+            captions to avoid overlapping text.
+          </p>
+        </section>
+
         <div class="form-actions">
           <button class="primary" type="submit" data-i18n="saveSettings">
             Save settings

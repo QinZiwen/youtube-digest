@@ -26,6 +26,7 @@ All runtime files sit in the repo root (Chrome loads the folder as-is):
 - `manifest.json` - MV3 manifest. Version must match `package.json`.
 - `background.js` - service worker. Owns **all network calls** and cross-surface message routing.
 - `content.js` - content script injected into `youtube.com/*` pages. Manipulates YouTube's DOM.
+- `transcript.js` - caption segmentation (`groupTranscriptEntries` and limits) shared by `sidepanel.js`; loaded before it in `sidepanel.html`.
 - `sidepanel.html/.css/.js` - the side panel UI (Transcript / Overview / Notes tabs).
 - `options.html/.css/.js` - the Settings page (keys, language, destructive actions, customization prompt).
 - `settings.js` - shared non-secret config helpers loaded via `importScripts("settings.js")` in the background worker.
@@ -37,10 +38,10 @@ All runtime files sit in the repo root (Chrome loads the folder as-is):
 
 ### Four runtime surfaces and their message flow
 
-The side panel and content script never call providers directly; they send `chrome.runtime.sendMessage({ action, ... })` to the background service worker, which dispatches on `message.action` in `background.js` (~line 350). Known actions: `fetchTranscript`, `analyzeTranscript`, `explainSelection`, `saveNote`, `getNotes`, `deleteNote`, `getVideoInfo`, `translateContent`, `checkConfig`, `openOptions`, `openSidePanel`, and `relayToContent` (background -> content script). Responses use the `{ success, ... }` convention with an `error` code and user-facing `message` on failure.
+The side panel and content script never call providers directly; they send `chrome.runtime.sendMessage({ action, ... })` to the background service worker, which dispatches on `message.action` in `background.js` (~line 350). Known actions: `fetchTranscript`, `analyzeTranscript`, `explainSelection`, `saveNote`, `getNotes`, `deleteNote`, `getVideoInfo`, `translateContent`, `checkConfig`, `openOptions`, `openSidePanel`, and `relayToContent` (background -> content script). The side panel also sends `showVideoSubtitle` to the content script directly (falling back to `relayToContent`) to mirror its highlighted transcript row onto the player; this is presentation-only and makes no provider calls. Responses use the `{ success, ... }` convention with an `error` code and user-facing `message` on failure.
 
-- **background.js**: `handleFetchTranscript` calls Supadata with `mode=native`, `text=false`, `lang=en` (never falls back to generated transcription; HTTP 206 = no native track, 202 = async job polled by `pollTranscriptJob`). It parses caption chunks (offsets in ms) into `{ text, start, duration, language }` plus a plain-text and a `[MM:SS]`-timestamped variant. `requestAiCompletion` posts to `YTD_SETTINGS.chatCompletionsUrl()` in non-thinking mode with idle (50s) and hard (120s) timeouts and a 2 MiB response cap.
-- **content.js**: injects the "Digest" button into YouTube's action bar and a note button into the player. YouTube is an SPA, so it listens for `yt-navigate-finish` and re-reconciles buttons via `MutationObserver` + resize listener. Also extracts video info and highlights key moments on the progress bar.
+- **background.js**: `handleFetchTranscript` calls Supadata with `mode=native`, `text=false`, `lang=en` (never falls back to generated transcription; HTTP 206 = no native track, 202 = async job polled by `pollTranscriptJob`). It parses caption chunks (offsets in ms) into `{ text, start, duration, language }` plus a plain-text and a `[MM:SS]`-timestamped variant. `requestAiCompletion` posts to `YTD_SETTINGS.chatCompletionsUrl()` in non-thinking mode with idle (50s) and hard (120s) timeouts and a 2 MiB response cap. The service worker calls `setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" })`, so content scripts cannot use `chrome.storage.local` directly; the subtitle mirror works because the side panel (trusted) reads the preference and sends rendered rows.
+- **content.js**: injects the "Digest" button into YouTube's action bar and a note button into the player. YouTube is an SPA, so it listens for `yt-navigate-finish` and re-reconciles buttons via `MutationObserver` + resize listener. Also extracts video info and highlights key moments on the progress bar. It renders the optional on-video subtitle overlay from `showVideoSubtitle` messages: the side panel owns segmentation, timing, display language, and translation, and this script only draws the row it sends (original line plus Chinese line when the panel shows one). Messages are rate-limited to changes plus a 2-second heartbeat; the overlay hides itself after 5 seconds without a message, so closing the panel or leaving Transcript removes it. The content script does no storage or provider access.
 - **sidepanel.js**: UI state machine (`welcome` / `loading` / `results` / `error`), tab switching, transcript rendering, search highlighting, progressive translation, notes, and local cache. Tracks the active video and restores per-video transcript position and display-language mode.
 - **options.js**: settings page with English/Simplified Chinese UI. Uses a storage adapter over `chrome.storage.local` with a `localStorage` fallback (prefixed `youtubeDigestPreview:`) so the page works outside the extension.
 
@@ -55,10 +56,10 @@ Prompt text lives in `prompts/*.md` as `## Heading` sections each wrapping a fen
 ### Local storage
 
 All client-side state is in `chrome.storage.local`:
-- `ytd_settings` - keys and provider config.
+- `ytd_settings` - keys, provider config, and the on-video subtitle preference.
 - `digest_<videoId>` - cached transcript + analysis + translation caches per video. Capped at **20 videos**, entries older than **30 days** evicted.
 - notes - capped at **100** entries.
-- `ytd_display_language_modes_by_video` - per-video `original` / `zh` / `bilingual` choice (new videos default to `bilingual`).
+- `ytd_display_language_modes_by_video` - per-video `original` / `zh` / `bilingual` choice (new videos default to `bilingual`). The on-video subtitle mirror reflects it because it copies the rendered panel row.
 - `ytd_transcript_view_state` - transcript scroll position per video.
 - `ytd_options_language` - Settings page UI language.
 

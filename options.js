@@ -26,6 +26,13 @@ const YTD_OPTIONS = (() => {
       deepseekHelpSuffix: ".",
       privacyNote:
         "When you use AI features, DeepSeek receives the video transcript and relevant video context. Review DeepSeek's terms and pricing before saving.",
+      onVideoSubtitles: "On-video subtitles",
+      subtitleOverlayLabel:
+        "Show the highlighted transcript row on the video",
+      subtitleOverlayHelp:
+        "Mirrors the row currently highlighted in the Transcript tab onto the video, using the same English and Chinese lines the panel shows. Keep the Digest side panel open on Transcript while you watch. It adds no extra AI requests. Turn off YouTube's own captions to avoid overlapping text.",
+      subtitleSaved:
+        "Saved. The on-video subtitle mirror now follows this toggle.",
       saveSettings: "Save settings",
       localRemix: "Local remix",
       customizationTitle: "Want to use another AI model?",
@@ -95,6 +102,11 @@ const YTD_OPTIONS = (() => {
       deepseekHelpSuffix: "。",
       privacyNote:
         "使用 AI 功能时，DeepSeek 会收到视频字幕及相关视频上下文。保存前请查看 DeepSeek 的服务条款和价格。",
+      onVideoSubtitles: "视频内字幕",
+      subtitleOverlayLabel: "在视频上显示侧边栏当前高亮的字幕行",
+      subtitleOverlayHelp:
+        "把侧边栏 Transcript 中当前高亮的那一行同步显示到视频上，英文和中文与面板完全一致。观看时请让侧边栏保持打开并停留在 Transcript。不会产生额外的 AI 请求。请关闭 YouTube 自带字幕，避免文字重叠。",
+      subtitleSaved: "已保存。视频内字幕会立即跟随此开关。",
       saveSettings: "保存设置",
       localRemix: "本地改造",
       customizationTitle: "想使用其他 AI 模型？",
@@ -350,6 +362,9 @@ const YTD_OPTIONS = (() => {
     const form = doc.getElementById("settingsForm");
     const aiApiKeyInput = doc.getElementById("aiApiKey");
     const supadataApiKeyInput = doc.getElementById("supadataApiKey");
+    const subtitleOverlayEnabledInput = doc.getElementById(
+      "subtitleOverlayEnabled",
+    );
     const customizationPrompt = doc.getElementById("customizationPrompt");
     const copyCustomizationPromptBtn = doc.getElementById(
       "copyCustomizationPromptBtn",
@@ -422,6 +437,10 @@ const YTD_OPTIONS = (() => {
 
         aiApiKeyInput.value = settings.aiApiKey;
         supadataApiKeyInput.value = settings.supadataApiKey;
+        if (subtitleOverlayEnabledInput) {
+          subtitleOverlayEnabledInput.checked =
+            settings.subtitleOverlayEnabled === true;
+        }
         if (migration.migrated) {
           await storage.set({ [settingsApi.STORAGE_KEY]: settings });
           setStatus(saveStatus, "migrationWarning");
@@ -447,6 +466,7 @@ const YTD_OPTIONS = (() => {
       const settings = settingsApi.normalize({
         aiApiKey: aiApiKeyInput.value,
         supadataApiKey: supadataApiKeyInput.value,
+        subtitleOverlayEnabled: subtitleOverlayEnabledInput?.checked === true,
       });
 
       if (!settings.supadataApiKey) {
@@ -481,7 +501,12 @@ const YTD_OPTIONS = (() => {
 
     async function clearCachedDigests() {
       const all = await storage.get(null);
-      const keys = Object.keys(all).filter((key) => key.startsWith("digest_"));
+      const keys = Object.keys(all).filter(
+        (key) =>
+          key.startsWith("digest_") ||
+          // Older builds stored on-video subtitle translations here.
+          key.startsWith("ytd_subtitles_"),
+      );
       if (keys.length) await storage.remove(keys);
       setStatus(dataStatus, "clearedDigests", { count: keys.length });
     }
@@ -504,6 +529,24 @@ const YTD_OPTIONS = (() => {
     }
 
     form.addEventListener("submit", saveSettings);
+
+    // This toggle is not part of the key setup flow, so apply it as soon as it
+    // changes instead of waiting for the form submit (which requires keys).
+    if (subtitleOverlayEnabledInput) {
+      subtitleOverlayEnabledInput.addEventListener("change", async () => {
+        try {
+          const stored = await storage.get(settingsApi.STORAGE_KEY);
+          const settings = settingsApi.normalize(stored[settingsApi.STORAGE_KEY]);
+          settings.subtitleOverlayEnabled =
+            subtitleOverlayEnabledInput.checked === true;
+          await storage.set({ [settingsApi.STORAGE_KEY]: settings });
+          setStatus(saveStatus, "subtitleSaved");
+        } catch (_error) {
+          setStatus(saveStatus, "saveFailed");
+        }
+      });
+    }
+
     copyCustomizationPromptBtn.addEventListener(
       "click",
       copyCustomizationPrompt,

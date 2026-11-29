@@ -11,10 +11,12 @@ function loadSidepanelHelpers({
   sendMessage = () => Promise.resolve({}),
   setTimeoutImpl = () => 0,
   clearTimeoutImpl = () => {},
+  storageSeed = {},
+  querySelector = () => null,
 } = {}) {
   const listeners = { addListener() {} };
   const sessionStorage = {};
-  const localStorage = {};
+  const localStorage = { ...storageSeed };
   const sandbox = {
     console,
     URL,
@@ -30,7 +32,7 @@ function loadSidepanelHelpers({
     document: {
       addEventListener() {},
       querySelectorAll: () => [],
-      querySelector: () => null,
+      querySelector,
       getElementById: () => null,
       createElement: () => {
         let value = "";
@@ -66,6 +68,7 @@ function loadSidepanelHelpers({
     YTD_SETTINGS: {},
   };
   sandbox.globalThis = sandbox;
+  vm.runInNewContext(read("transcript.js"), sandbox);
   vm.runInNewContext(read("sidepanel.js"), sandbox);
   return sandbox.__YTD_TRANSCRIPT_TESTING__;
 }
@@ -84,9 +87,10 @@ function loadBackgroundHelpers({
     setPanelBehavior() {},
     setOptions: () => Promise.resolve(),
   },
+  storageSeed = {},
 } = {}) {
   const listeners = { addListener() {} };
-  const localStorage = { ytd_settings: settings };
+  const localStorage = { ytd_settings: settings, ...storageSeed };
   const sandbox = {
     console,
     URL,
@@ -115,6 +119,7 @@ function loadBackgroundHelpers({
             }
           },
         },
+        onChanged: listeners,
       },
       action: { onClicked: listeners },
       sidePanel,
@@ -125,7 +130,12 @@ function loadBackgroundHelpers({
         getURL: (resourcePath) => `chrome-extension://test/${resourcePath}`,
         sendMessage: () => Promise.resolve({ success: true }),
       },
-      tabs: { onUpdated: listeners, onActivated: listeners },
+      tabs: {
+        onUpdated: listeners,
+        onActivated: listeners,
+        query: async () => [],
+        sendMessage: async () => ({ success: true }),
+      },
     },
     YTD_SETTINGS: {
       STORAGE_KEY: "ytd_settings",
@@ -1062,4 +1072,130 @@ test("Explain returns English, Chinese, vocabulary, and grammar in one request",
     requests[0].messages[1].content,
     /We are going to talk about caching/,
   );
+});
+
+
+test("subtitle mirror reads the rendered row and skips pending translations", () => {
+  const { subtitleOverlayTextFromRow } = loadSidepanelHelpers();
+  const makeEl = (text, classes = []) => ({
+    textContent: text,
+    classList: { contains: (name) => classes.includes(name) },
+  });
+
+  const translatedRow = {
+    querySelector(selector) {
+      if (selector === ".transcript-original") return makeEl("Hello.");
+      if (selector === ".transcript-text") return null;
+      if (selector === ".transcript-translation") return makeEl("你好。");
+      return null;
+    },
+  };
+  const translated = subtitleOverlayTextFromRow(translatedRow);
+  assert.equal(translated.original, "Hello.");
+  assert.equal(translated.translation, "你好。");
+
+  const pendingRow = {
+    querySelector(selector) {
+      if (selector === ".transcript-original") return null;
+      if (selector === ".transcript-text") return makeEl("Legacy row.");
+      if (selector === ".transcript-translation") {
+        return makeEl("Waiting for translation...", ["translation-pending"]);
+      }
+      return null;
+    },
+  };
+  const pending = subtitleOverlayTextFromRow(pendingRow);
+  assert.equal(pending.original, "Legacy row.");
+  assert.equal(pending.translation, "");
+});
+
+test("the side panel mirrors its highlighted row to the video", async () => {
+  const sent = [];
+  const row = {
+    dataset: { seconds: "10" },
+    querySelector(selector) {
+      if (selector === ".transcript-original") {
+        return {
+          textContent: "Hello.",
+          classList: { contains: () => false },
+        };
+      }
+      if (selector === ".transcript-text") return null;
+      if (selector === ".transcript-translation") {
+        return {
+          textContent: "你好。",
+          classList: { contains: () => false },
+        };
+      }
+      return null;
+    },
+  };
+
+  const helpers = loadSidepanelHelpers({
+    storageSeed: {
+      ytd_settings: { subtitleOverlayEnabled: true },
+    },
+    sendMessage: async (message) => {
+      sent.push(message);
+      return { success: true };
+    },
+    querySelector: (selector) =>
+      selector === "#transcriptList .transcript-entry.active-playback"
+        ? row
+        : null,
+  });
+
+  await helpers.loadSubtitleOverlayPreference();
+  helpers.syncSubtitleOverlayFromActiveRow();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].action, "relayToContent");
+  assert.equal(sent[0].payload.action, "showVideoSubtitle");
+  assert.equal(sent[0].payload.original, "Hello.");
+  assert.equal(sent[0].payload.translation, "你好。");
+
+  // An unchanged row only heartbeats, so it is not resent immediately.
+  helpers.syncSubtitleOverlayFromActiveRow();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sent.length, 1);
+
+  helpers.hideSubtitleOverlayOnPage();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].payload.visible, false);
+});
+
+test("subtitle mirror lines follow the panel language mode", () => {
+  const { subtitleOverlayLinesForSegment } = loadSidepanelHelpers();
+  const segment = { id: "segment-0-0", text: "Hello." };
+  const entry = { source: "Hello.", translation: "你好。" };
+
+  const bilingual = subtitleOverlayLinesForSegment(segment, entry, "bilingual");
+  assert.equal(bilingual.original, "Hello.");
+  assert.equal(bilingual.translation, "你好。");
+
+  const chinese = subtitleOverlayLinesForSegment(segment, entry, "zh");
+  assert.equal(chinese.original, "");
+  assert.equal(chinese.translation, "你好。");
+
+  const original = subtitleOverlayLinesForSegment(segment, entry, "original");
+  assert.equal(original.original, "Hello.");
+  assert.equal(original.translation, "");
+
+  const pending = subtitleOverlayLinesForSegment(
+    segment,
+    { source: "Hello.", translation: "" },
+    "zh",
+  );
+  assert.equal(pending.original, "Hello.");
+  assert.equal(pending.translation, "");
+
+  const markup = subtitleOverlayLinesForSegment(
+    { id: "segment-1-0", text: "<i>Hello</i><br>world" },
+    { source: "", translation: "<b>你好</b><br>世界" },
+    "bilingual",
+  );
+  assert.equal(markup.original, "Hello world");
+  assert.equal(markup.translation, "你好 世界");
 });

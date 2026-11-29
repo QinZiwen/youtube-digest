@@ -31,6 +31,10 @@ let digestButtonObserver = null;
 let digestButtonReconcileTimer = null;
 let digestButtonResizeListenerAdded = false;
 
+// --- On-video subtitle overlay ---
+let ytdSubtitleOverlayTimer = null;
+let ytdSubtitleResizeListenerAdded = false;
+
 // ============================================================
 // INITIALIZATION
 // ============================================================
@@ -54,6 +58,7 @@ function init() {
   // (YouTube is an SPA, so elements appear/disappear as you navigate)
   setupButtonObserver();
   setupDigestButtonResizeListener();
+  initSubtitles();
 }
 
 /**
@@ -141,10 +146,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === "getCurrentTime") {
     // Return the current video playback time (used by auto-scroll)
     const video = document.querySelector("video.html5-main-video");
+    const player = findPlayerContainer();
     sendResponse({
       // Sub-second precision drives karaoke word highlighting.
       currentTime: video ? Math.round(video.currentTime * 1000) / 1000 : 0,
       paused: video ? video.paused : true,
+      adShowing: !!(
+        player &&
+        player.classList &&
+        player.classList.contains("ad-showing")
+      ),
     });
     return false;
   }
@@ -160,6 +171,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === "showNoteSavedFeedback") {
     // Show brief feedback that note was saved
     showNoteSavedToast(message.note);
+    sendResponse({ success: true });
+    return false;
+  }
+
+  if (message.action === "showVideoSubtitle") {
+    // The side panel mirrors its currently highlighted transcript row here.
+    showVideoSubtitle(message);
     sendResponse({ success: true });
     return false;
   }
@@ -696,6 +714,160 @@ function showNoteSavedToast(note) {
 }
 
 // ============================================================
+// ON-VIDEO SUBTITLE MIRROR
+// ============================================================
+
+// The side panel owns transcript timing, segmentation, and translation. It
+// sends the row it currently highlights, and this section only renders that
+// row over the player. One pipeline means the overlay always matches the panel
+// and never triggers extra DeepSeek requests.
+
+const SUBTITLE_OVERLAY_ID = "ytd-subtitle-overlay";
+const SUBTITLE_HIDE_AFTER_MS = 5000;
+
+function findPlayerContainer() {
+  return document.querySelector(
+    "#movie_player.html5-video-player, #movie_player, .html5-video-player",
+  );
+}
+
+function normalizeSubtitleLine(text) {
+  return String(text || "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function updateSubtitleOverlayScale(overlay, player) {
+  const width = player.clientWidth || 0;
+  const size = Math.max(15, Math.min(30, Math.round(width * 0.021) || 15));
+  overlay.style.fontSize = `${size}px`;
+}
+
+function ensureSubtitleOverlay(player) {
+  if (!player) return null;
+
+  let overlay = document.getElementById(SUBTITLE_OVERLAY_ID);
+  if (overlay && overlay.isConnected && overlay.parentElement === player) {
+    if (overlay._ytdOriginal && overlay._ytdTranslation) return overlay;
+    // An overlay injected by an older content-script instance has no line
+    // references. Replace it instead of writing into a stale shape.
+    overlay.remove();
+    overlay = null;
+  }
+
+  // YouTube may have replaced the player element, leaving a stale overlay.
+  document
+    .querySelectorAll(`#${SUBTITLE_OVERLAY_ID}`)
+    .forEach((node) => node.remove());
+
+  overlay = document.createElement("div");
+  overlay.id = SUBTITLE_OVERLAY_ID;
+  overlay.setAttribute("aria-hidden", "true");
+  overlay.style.cssText = `
+    position: absolute;
+    left: 50%;
+    bottom: clamp(64px, 12%, 132px);
+    transform: translateX(-50%);
+    max-width: 78%;
+    padding: 5px 14px;
+    border-radius: 10px;
+    background: rgba(8, 8, 8, 0.74);
+    color: #ffffff;
+    font-family: "Roboto", "Arial", sans-serif;
+    font-size: 20px;
+    font-weight: 600;
+    line-height: 1.4;
+    text-align: center;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.75);
+    white-space: pre-wrap;
+    pointer-events: none;
+    user-select: none;
+    z-index: 9998;
+    display: none;
+  `;
+
+  const originalLine = document.createElement("span");
+  originalLine.style.cssText = "display: block;";
+  const translationLine = document.createElement("span");
+  translationLine.style.cssText =
+    "display: block; margin-top: 3px; color: #eaf6e1; font-size: 0.9em; font-weight: 500;";
+  overlay._ytdOriginal = originalLine;
+  overlay._ytdTranslation = translationLine;
+  overlay.appendChild(originalLine);
+  overlay.appendChild(translationLine);
+
+  player.appendChild(overlay);
+  updateSubtitleOverlayScale(overlay, player);
+  return overlay;
+}
+
+function hideVideoSubtitle() {
+  if (ytdSubtitleOverlayTimer) {
+    clearTimeout(ytdSubtitleOverlayTimer);
+    ytdSubtitleOverlayTimer = null;
+  }
+
+  const overlay = document.getElementById(SUBTITLE_OVERLAY_ID);
+  if (!overlay) return;
+  if (!overlay._ytdOriginal) {
+    overlay.remove();
+    return;
+  }
+  overlay.style.display = "none";
+  overlay._ytdOriginal.textContent = "";
+  overlay._ytdTranslation.textContent = "";
+}
+
+/**
+ * Renders the side panel's currently highlighted row. Every message refreshes
+ * the hide timer; when the panel closes, stops tracking, or changes tabs, the
+ * messages stop and the overlay disappears after a few seconds.
+ */
+function showVideoSubtitle(message) {
+  if (message?.visible === false) {
+    hideVideoSubtitle();
+    return;
+  }
+
+  const original = normalizeSubtitleLine(message?.original);
+  const translation = normalizeSubtitleLine(message?.translation);
+  if (!original && !translation) {
+    hideVideoSubtitle();
+    return;
+  }
+
+  const overlay = ensureSubtitleOverlay(findPlayerContainer());
+  if (!overlay) return;
+
+  if (ytdSubtitleOverlayTimer) clearTimeout(ytdSubtitleOverlayTimer);
+  ytdSubtitleOverlayTimer = setTimeout(hideVideoSubtitle, SUBTITLE_HIDE_AFTER_MS);
+
+  overlay._ytdOriginal.textContent = original;
+  overlay._ytdOriginal.style.display = original ? "block" : "none";
+  overlay._ytdTranslation.textContent = translation;
+  overlay._ytdTranslation.style.display = translation ? "block" : "none";
+  overlay.style.display = "block";
+}
+
+function refreshSubtitleOverlayScale() {
+  const overlay = document.getElementById(SUBTITLE_OVERLAY_ID);
+  const player = findPlayerContainer();
+  if (overlay && player) updateSubtitleOverlayScale(overlay, player);
+}
+
+function setupSubtitleResizeListener() {
+  if (ytdSubtitleResizeListenerAdded) return;
+
+  window.addEventListener("resize", refreshSubtitleOverlayScale);
+  document.addEventListener("fullscreenchange", refreshSubtitleOverlayScale);
+  ytdSubtitleResizeListenerAdded = true;
+}
+
+function initSubtitles() {
+  setupSubtitleResizeListener();
+}
+
+// ============================================================
 // VIDEO INFO EXTRACTION
 // ============================================================
 
@@ -831,6 +1003,12 @@ document.addEventListener("yt-navigate-finish", () => {
   // Remove any toasts
   const existingToast = document.getElementById("ytd-note-toast");
   if (existingToast) existingToast.remove();
+
+  // The new page has no active row yet; hide the mirrored subtitle.
+  hideVideoSubtitle();
+  document
+    .querySelectorAll(`#${SUBTITLE_OVERLAY_ID}`)
+    .forEach((node) => node.remove());
 
   // Re-inject buttons for the new video (with a small delay for YouTube to render)
   setTimeout(() => {

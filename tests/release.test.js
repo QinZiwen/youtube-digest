@@ -336,3 +336,21 @@ test("published prompt files contain runtime sections", () => {
     }
   }
 });
+
+test("on-video subtitles mirror the panel without direct storage access", () => {
+  const content = read("content.js");
+  const sidepanel = read("sidepanel.js");
+  const manifest = JSON.parse(read("manifest.json"));
+  const sidepanelHtml = read("sidepanel.html");
+
+  // Content scripts cannot use the trusted storage surface directly.
+  assert.doesNotMatch(content, /chrome\.storage/);
+  assert.match(content, /message\.action === "showVideoSubtitle"/);
+  assert.match(content, /function showVideoSubtitle/);
+  assert.match(sidepanel, /action: "showVideoSubtitle"/);
+  assert.deepEqual(manifest.content_scripts[0].js, ["content.js"]);
+  assert.match(
+    sidepanelHtml,
+    /<script src="transcript\.js"><\/script>\s*<script src="sidepanel\.js"><\/script>/,
+  );
+});

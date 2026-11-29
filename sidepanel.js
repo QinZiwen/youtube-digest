@@ -33,6 +33,9 @@ let errorAction = null;
 // The universal language control supports original content, Chinese, and an
 // aligned bilingual view across Transcript, Overview, and Notes.
 let currentTranscriptMode = "bilingual";
+// The semantic segments currently rendered in the transcript list. The
+// subtitle mirror reads translations from the same cache entries the rows use.
+let activeTranscriptSegments = [];
 const DEFAULT_TRANSCRIPT_MODE = "bilingual";
 const DISPLAY_LANGUAGE_MODE_KEY = "ytd_display_language_modes_by_video";
 const DISPLAY_LANGUAGE_MODES = new Set(["original", "zh", "bilingual"]);
@@ -116,189 +119,12 @@ let lastTranscriptScrollTop = 0;
 // TRANSCRIPT GROUPING
 // ============================================================
 
-// One completed sentence per transcript row. minChars is effectively disabled
-// so short sentences are never merged into the next one. Captions without any
-// sentence punctuation fall back to the smaller unpunctuated caps below so a
-// row still reads like a line of speech instead of a paragraph.
-const TRANSCRIPT_SEGMENT_LIMITS = Object.freeze({
-  minChars: 1,
-  idealChars: 180,
-  maxChars: 320,
-  maxSeconds: 20,
-  unpunctuatedMaxChars: 120,
-  unpunctuatedMaxSeconds: 8,
-});
-
-function normalizeCaptionText(text) {
-  return String(text || "")
-    .replace(/\s+/g, " ")
-    .replace(/([\u3400-\u9fff])\s+([\u3400-\u9fff])/g, "$1$2")
-    .replace(/([，。；：！？])\s+(?=[\u3400-\u9fff])/g, "$1")
-    .replace(/\s+([,.;:!?，。；：！？])/g, "$1")
-    .trim();
-}
-
-/**
- * Splits a single oversized thought at the strongest nearby punctuation.
- * Word boundaries are the final safety valve for captions with no punctuation.
- */
-function splitOversizedThought(text, maxChars) {
-  const parts = [];
-  let rest = normalizeCaptionText(text);
-
-  while (rest.length > maxChars) {
-    const windowText = rest.slice(0, maxChars + 1);
-    const lowerBound = Math.floor(maxChars * 0.55);
-    let cut = -1;
-
-    for (const pattern of [/[;:；：]\s*/g, /[,，]\s*/g, /\s/g]) {
-      pattern.lastIndex = 0;
-      let match;
-      while ((match = pattern.exec(windowText))) {
-        if (match.index >= lowerBound) cut = match.index + match[0].length;
-      }
-      if (cut > 0) break;
-    }
-
-    if (cut <= 0) cut = maxChars;
-    parts.push(rest.slice(0, cut).trim());
-    rest = rest.slice(cut).trim();
-  }
-
-  if (rest) parts.push(rest);
-  return parts;
-}
-
-/**
- * Reconstructs complete sentences across raw caption boundaries. Each segment
- * keeps the timestamp of the first caption that contributed text. A finished
- * sentence always ends a row; character and time limits only split a sentence
- * that is itself oversized. Punctuation-free captions use the smaller
- * unpunctuated caps so they still read as line-sized rows instead of
- * paragraphs.
- */
-function groupTranscriptEntries(entries, limits = TRANSCRIPT_SEGMENT_LIMITS) {
-  if (!Array.isArray(entries) || entries.length === 0) return [];
-
-  const pieces = [];
-  entries.forEach((entry, entryIndex) => {
-    const text = normalizeCaptionText(entry?.text);
-    if (!text) return;
-    const start = Number.isFinite(Number(entry.start)) ? Number(entry.start) : 0;
-    const duration = Math.max(0, Number(entry.duration) || 0);
-    const sentenceParts =
-      text.match(/[^.!?;:,。！？；：，]+(?:[.!?;:,。！？；：，]+["')\]”’）】」』]*|$)/g) ||
-      [text];
-    // Punctuation-free captions cannot form sentences, so split them at the
-    // smaller unpunctuated cap instead of the full segment cap.
-    const oversizedLimit = /[.!?。！？…]/.test(text)
-      ? limits.maxChars
-      : limits.unpunctuatedMaxChars || limits.maxChars;
-    const firstPieceIndex = pieces.length;
-    let consumedChars = 0;
-
-    sentenceParts.forEach((sentencePart) => {
-      const cleanPart = normalizeCaptionText(sentencePart);
-      if (!cleanPart) return;
-      const oversizedParts = splitOversizedThought(cleanPart, oversizedLimit);
-      oversizedParts.forEach((part, partIndex) => {
-        const startRatio = text.length
-          ? Math.min(1, consumedChars / text.length)
-          : 0;
-        consumedChars += part.length + 1;
-        const endRatio = text.length
-          ? Math.min(1, consumedChars / text.length)
-          : 0;
-        pieces.push({
-          text: part,
-          start: start + duration * startRatio,
-          // Piece end feeds karaoke word timing. Missing durations are resolved
-          // from the next piece or the segment end in the renderer.
-          end: duration > 0 ? start + duration * endRatio : null,
-          semanticEnd:
-            /[.!?。！？]["')\]”’）】」』]*$/.test(part) ||
-            oversizedParts.length > 1,
-          clauseEnd: /[;:,；：，]["')\]”’）】」』]*$/.test(part),
-          sourceOrder: `${entryIndex}:${partIndex}`,
-        });
-      });
-    });
-
-    // Anchor the cue end to the caption's own duration instead of the final
-    // character ratio, so word timing cannot drift short.
-    if (duration > 0 && pieces.length > firstPieceIndex) {
-      pieces[pieces.length - 1].end = start + duration;
-    }
-  });
-
-  const grouped = [];
-  let current = null;
-
-  const flush = () => {
-    if (!current || !current.text.trim()) return;
-    const index = grouped.length;
-    const text = normalizeCaptionText(current.text);
-    const lastPiece = current.pieces[current.pieces.length - 1];
-    grouped.push({
-      id: `segment-${index}-${Math.round(current.start * 1000)}`,
-      start: current.start,
-      end: Number.isFinite(lastPiece?.end) ? lastPiece.end : null,
-      text,
-      texts: [text],
-      // Caption-level piece boundaries let karaoke timing stay aligned inside
-      // multi-caption segments without changing the visible text.
-      pieces: current.pieces,
-    });
-    current = null;
-  };
-
-  pieces.forEach((piece) => {
-    if (!current) current = { start: piece.start, text: "", pieces: [] };
-    current.pieces.push({
-      text: piece.text,
-      start: piece.start,
-      end: piece.end,
-    });
-    current.text = normalizeCaptionText(`${current.text} ${piece.text}`);
-    const elapsed = Math.max(0, piece.start - current.start);
-    const hasSentencePunctuation = /[.!?。！？…]/.test(current.text);
-    const unpunctuatedChars =
-      limits.unpunctuatedMaxChars || limits.maxChars;
-    const unpunctuatedSeconds =
-      limits.unpunctuatedMaxSeconds || limits.maxSeconds;
-    const comfortablySized = current.text.length >= limits.minChars;
-    const reachedIdeal = current.text.length >= limits.idealChars;
-    const atNaturalBoundary =
-      piece.semanticEnd ||
-      (piece.clauseEnd &&
-        (reachedIdeal ||
-          current.text.length >= limits.maxChars ||
-          elapsed >= limits.maxSeconds));
-    const reachedGuardrail =
-      atNaturalBoundary &&
-      (current.text.length >= limits.maxChars || elapsed >= limits.maxSeconds);
-    const reachedUnpunctuatedCap =
-      !hasSentencePunctuation &&
-      (current.text.length >= unpunctuatedChars ||
-        elapsed >= unpunctuatedSeconds);
-    const reachedHardGuardrail =
-      current.text.length >= Math.round(limits.maxChars * 1.2) ||
-      elapsed >= limits.maxSeconds + 5;
-
-    if (
-      (atNaturalBoundary && (comfortablySized || elapsed >= 8)) ||
-      (atNaturalBoundary && reachedIdeal) ||
-      reachedGuardrail ||
-      reachedUnpunctuatedCap ||
-      reachedHardGuardrail
-    ) {
-      flush();
-    }
-  });
-  flush();
-
-  return grouped;
-}
+// Segmentation lives in transcript.js so the side panel and the on-video
+// subtitle overlay produce identical segment IDs and share translations.
+const TRANSCRIPT_SEGMENT_LIMITS = YTD_TRANSCRIPT.TRANSCRIPT_SEGMENT_LIMITS;
+const normalizeCaptionText = YTD_TRANSCRIPT.normalizeCaptionText;
+const splitOversizedThought = YTD_TRANSCRIPT.splitOversizedThought;
+const groupTranscriptEntries = YTD_TRANSCRIPT.groupTranscriptEntries;
 
 // ============================================================
 // KARAOKE WORD SYNC (English original text only)
@@ -475,6 +301,8 @@ function renderOriginalTranscriptText(text, segment) {
 document.addEventListener("DOMContentLoaded", async () => {
   setTranscriptModeButtons(DEFAULT_TRANSCRIPT_MODE);
   setupEventListeners();
+  setupSubtitleOverlayPreferenceListener();
+  await loadSubtitleOverlayPreference();
   await evictOldCacheEntries(20);
 
   const configStatus = await chrome.runtime.sendMessage({
@@ -837,6 +665,7 @@ async function startDigest(videoId, videoUrl) {
       }
     }
 
+
     if (currentVideoTitle || currentChannelName) {
       const videoInfo = document.getElementById("videoInfo");
       document.getElementById("videoTitle").textContent = currentVideoTitle;
@@ -909,6 +738,7 @@ async function startDigest(videoId, videoUrl) {
   currentTranscriptText = transcriptResult.transcriptText;
   currentTranscriptTimestamped = transcriptResult.transcriptTextTimestamped;
   currentTranscriptLanguage = transcriptResult.language || null;
+
 
   // Render transcript immediately (no LLM needed)
   renderTranscript();
@@ -1292,11 +1122,14 @@ function renderTranscript() {
 
   // Group entries using smart sentence-boundary + time-guardrail logic
   const grouped = groupTranscriptEntries(currentTranscript);
+  activeTranscriptSegments = grouped;
 
-  grouped.forEach((group) => {
+  grouped.forEach((group, index) => {
     const div = document.createElement("div");
     div.className = "transcript-entry";
     div.dataset.seconds = group.start;
+    div.dataset.segmentId = group.id;
+    div.dataset.segmentIndex = index;
 
     const minutes = Math.floor(group.start / 60);
     const seconds = Math.floor(group.start % 60);
@@ -2675,6 +2508,215 @@ async function deleteNote(noteId) {
 // (e.g., to read ahead), auto-scroll pauses and a "Follow playback" button
 // appears so they can resume it. Highlight always stays active regardless.
 
+// --- On-video subtitle mirror -------------------------------------------
+// The panel is the single source of truth for transcript timing and display
+// language. It mirrors the row it currently highlights onto the player instead
+// of running a second subtitle/translation pipeline.
+
+const SUBTITLE_OVERLAY_HEARTBEAT_MS = 2000;
+
+let subtitleOverlayEnabled = false;
+let subtitleOverlayVisible = false;
+let lastSubtitleOverlayKey = "";
+let lastSubtitleOverlaySentAt = 0;
+
+async function loadSubtitleOverlayPreference() {
+  try {
+    const stored = await chrome.storage.local.get("ytd_settings");
+    subtitleOverlayEnabled =
+      stored?.ytd_settings?.subtitleOverlayEnabled === true;
+  } catch (_error) {
+    subtitleOverlayEnabled = false;
+  }
+  if (!subtitleOverlayEnabled) hideSubtitleOverlayOnPage();
+}
+
+function setupSubtitleOverlayPreferenceListener() {
+  const onChanged = chrome.storage?.onChanged;
+  if (!onChanged?.addListener) return;
+
+  onChanged.addListener((changes, areaName) => {
+    if (areaName !== "local" || !Object.hasOwn(changes, "ytd_settings")) return;
+    subtitleOverlayEnabled =
+      changes.ytd_settings?.newValue?.subtitleOverlayEnabled === true;
+    if (!subtitleOverlayEnabled) hideSubtitleOverlayOnPage();
+  });
+}
+
+async function sendVideoSubtitleMessage(payload) {
+  const message = { action: "showVideoSubtitle", ...payload };
+
+  if (youtubeTabId) {
+    try {
+      await chrome.tabs.sendMessage(youtubeTabId, message);
+      return;
+    } catch (_error) {
+      // Fall back to the background relay if the tab handle is stale.
+    }
+  }
+
+  try {
+    await chrome.runtime.sendMessage({
+      action: "relayToContent",
+      payload: message,
+    });
+  } catch (_error) {
+    // YouTube tab closed; the overlay hides on its own timeout.
+  }
+}
+
+function hideSubtitleOverlayOnPage() {
+  if (!subtitleOverlayVisible && !lastSubtitleOverlayKey) return;
+  subtitleOverlayVisible = false;
+  lastSubtitleOverlayKey = "";
+  lastSubtitleOverlaySentAt = 0;
+  void sendVideoSubtitleMessage({ visible: false });
+}
+
+function getSubtitleMirrorDebugState() {
+  return {
+    enabled: subtitleOverlayEnabled,
+    visible: subtitleOverlayVisible,
+    mode: currentTranscriptMode,
+    lastKey: lastSubtitleOverlayKey,
+    lastSentAgoMs: lastSubtitleOverlaySentAt
+      ? Date.now() - lastSubtitleOverlaySentAt
+      : null,
+  };
+}
+
+function stripSubtitleOverlayMarkup(text) {
+  return String(text || "")
+    .replace(/<\/?(?:i|em|b|strong|u|br)\s*\/?>/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * The same original and translation lines the panel renders for a segment.
+ * "original" never shows Chinese; "zh" shows the translation once available.
+ */
+function subtitleOverlayLinesForSegment(segment, entry, mode) {
+  const original = stripSubtitleOverlayMarkup(
+    entry?.source || segment?.text || "",
+  );
+  const translation = stripSubtitleOverlayMarkup(entry?.translation || "");
+
+  if (mode === "original") {
+    return { original, translation: "" };
+  }
+  if (mode === "zh") {
+    return translation
+      ? { original: "", translation }
+      : { original, translation: "" };
+  }
+  return { original, translation };
+}
+
+/**
+ * Reads the two lines currently painted in a transcript row. Pending or
+ * failed translations are treated as absent.
+ */
+function readRenderedSubtitleLines(row) {
+  const originalEl =
+    row.querySelector(".transcript-original") ||
+    row.querySelector(".transcript-text");
+  const translationEl = row.querySelector(".transcript-translation");
+  let translation = translationEl ? translationEl.textContent.trim() : "";
+  if (
+    translationEl &&
+    (translationEl.classList.contains("translation-pending") ||
+      translationEl.classList.contains("translation-error"))
+  ) {
+    translation = "";
+  }
+
+  return {
+    original: originalEl ? originalEl.textContent.trim() : "",
+    translation,
+  };
+}
+
+/**
+ * Reads the mirrored lines for a transcript row. Segment-backed rows use the
+ * same cache entries the panel renders; the visible row is also read so the
+ * overlay still gets Chinese if either side has it.
+ */
+function subtitleOverlayTextFromRow(row) {
+  if (!row) return { original: "", translation: "" };
+
+  const rendered = readRenderedSubtitleLines(row);
+  const index = Number(row.dataset?.segmentIndex);
+  if (!Number.isInteger(index) || !activeTranscriptSegments[index]) {
+    return rendered;
+  }
+
+  const segment = activeTranscriptSegments[index];
+  const lines = subtitleOverlayLinesForSegment(
+    segment,
+    getTranscriptCacheEntry(segment),
+    currentTranscriptMode,
+  );
+
+  return {
+    original: lines.original || rendered.original,
+    translation:
+      currentTranscriptMode === "original"
+        ? ""
+        : lines.translation || rendered.translation,
+  };
+}
+
+/**
+ * Sends the active row when it changes. A heartbeat every couple of seconds
+ * keeps the content overlay alive while the video is paused; when the panel
+ * closes or stops tracking, the messages stop and the overlay times out.
+ */
+function syncSubtitleOverlayFromActiveRow() {
+  if (!subtitleOverlayEnabled) {
+    hideSubtitleOverlayOnPage();
+    return;
+  }
+
+  const activeEntry = document.querySelector(
+    "#transcriptList .transcript-entry.active-playback",
+  );
+  if (!activeEntry) return;
+
+  // The highlighted row may sit outside the translation observer window (for
+  // example after restoring a saved reading position). Ask the panel's normal
+  // queue to translate it so the mirrored row can show Chinese.
+  const activeIndex = Number(activeEntry.dataset?.segmentIndex);
+  if (Number.isInteger(activeIndex) && currentTranscriptMode !== "original") {
+    const activeSegment = activeTranscriptSegments[activeIndex];
+    if (activeSegment && !hasCachedTranslation(activeSegment)) {
+      activeTranslationQueue?.enqueue?.(activeIndex);
+    }
+  }
+
+  const { original, translation } = subtitleOverlayTextFromRow(activeEntry);
+  if (!original && !translation) {
+    hideSubtitleOverlayOnPage();
+    return;
+  }
+
+  const key = `${currentVideoId}|${currentTranscriptMode}|${
+    activeEntry.dataset.seconds || ""
+  }|${original}|${translation}`;
+  const now = Date.now();
+  if (
+    key === lastSubtitleOverlayKey &&
+    now - lastSubtitleOverlaySentAt < SUBTITLE_OVERLAY_HEARTBEAT_MS
+  ) {
+    return;
+  }
+
+  lastSubtitleOverlayKey = key;
+  lastSubtitleOverlaySentAt = now;
+  subtitleOverlayVisible = true;
+  void sendVideoSubtitleMessage({ original, translation });
+}
+
 /**
  * Starts polling the video's current time and highlighting/scrolling
  * to the matching transcript entry.
@@ -2716,6 +2758,9 @@ function stopPlaybackTracking() {
   lastAutoScrollTime = 0;
   document.getElementById("followPlaybackBtn").style.display = "none";
 
+  // There is no highlighted row any more, so remove the mirrored subtitle.
+  hideSubtitleOverlayOnPage();
+
   // Remove active highlights
   document
     .querySelectorAll(".transcript-entry.active-playback")
@@ -2738,8 +2783,15 @@ async function playbackTrackingTick() {
 
     if (!result.success || !result.response) return;
 
+    // Ads do not map to transcript time; hide instead of mirroring row 0.
+    if (result.response.adShowing) {
+      hideSubtitleOverlayOnPage();
+      return;
+    }
+
     const currentTime = result.response.currentTime || 0;
     highlightActiveEntry(currentTime);
+    syncSubtitleOverlayFromActiveRow();
   } catch (error) {
     // Silently ignore — YouTube tab might be closed or navigated away
   }
@@ -3204,6 +3256,7 @@ function renderTranscriptModeRows(segments, mode) {
   const transcriptList = document.getElementById("transcriptList");
   if (!transcriptList) return [];
   transcriptList.innerHTML = "";
+  activeTranscriptSegments = segments;
 
   const existingBadge = document.getElementById("transcriptSourceBadge");
   if (existingBadge) existingBadge.remove();
@@ -3488,6 +3541,12 @@ globalThis.__YTD_TRANSCRIPT_TESTING__ = {
   renderTranscriptSegmentContent,
   renderExplanationContent,
   normalizeTranscriptCacheEntry,
+  loadSubtitleOverlayPreference,
+  syncSubtitleOverlayFromActiveRow,
+  hideSubtitleOverlayOnPage,
+  getSubtitleMirrorDebugState,
+  subtitleOverlayLinesForSegment,
+  subtitleOverlayTextFromRow,
   transcriptSourceForDisplay,
   buildWordTimings,
   renderKaraokeInlineMarkup,

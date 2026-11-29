@@ -51,6 +51,20 @@ test("legacy custom migration clears only the AI key and is idempotent", () => {
   assert.equal(configuredDeepSeek.aiApiKey, "new-deepseek-key");
 });
 
+test("subtitle overlay setting is opt-in and survives normalization", () => {
+  assert.equal(settings.DEFAULTS.subtitleOverlayEnabled, false);
+  assert.equal(settings.normalize({}).subtitleOverlayEnabled, false);
+  assert.equal(
+    settings.normalize({ subtitleOverlayEnabled: "true" })
+      .subtitleOverlayEnabled,
+    false,
+  );
+  assert.equal(
+    settings.normalize({ subtitleOverlayEnabled: true }).subtitleOverlayEnabled,
+    true,
+  );
+});
+
 test("Supadata receives a canonical YouTube URL", () => {
   assert.equal(
     settings.canonicalYouTubeUrl("ydTeb_I0b94"),
