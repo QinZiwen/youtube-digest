@@ -34,6 +34,11 @@ let digestButtonResizeListenerAdded = false;
 // --- On-video subtitle overlay ---
 let ytdSubtitleOverlayTimer = null;
 let ytdSubtitleResizeListenerAdded = false;
+let ytdSubtitleToggle = null;
+let ytdSubtitleToggleIdleTimer = null;
+let ytdSubtitleToggleActiveTimer = null;
+let ytdSubtitleHiddenByUser = false;
+let ytdLastSubtitlePayload = null;
 
 // ============================================================
 // INITIALIZATION
@@ -724,6 +729,21 @@ function showNoteSavedToast(note) {
 
 const SUBTITLE_OVERLAY_ID = "ytd-subtitle-overlay";
 const SUBTITLE_HIDE_AFTER_MS = 5000;
+const SUBTITLE_TOGGLE_ID = "ytd-subtitle-toggle";
+const SUBTITLE_TOGGLE_IDLE_MS = 2000;
+const SUBTITLE_TOGGLE_ACTIVE_MS = SUBTITLE_HIDE_AFTER_MS;
+// Marks the player element as handled by THIS content-script instance. A plain
+// boolean would survive an extension reload and stop the new instance from
+// binding its handlers.
+const SUBTITLE_TOGGLE_HOVER_TOKEN = {};
+
+const SUBTITLE_TOGGLE_ICON = `
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+       stroke="currentColor" stroke-width="2" aria-hidden="true">
+    <rect x="3" y="5" width="18" height="14" rx="2"></rect>
+    <path d="M7 12h3M14 12h3"></path>
+  </svg>
+`;
 
 function findPlayerContainer() {
   return document.querySelector(
@@ -873,19 +893,216 @@ function renderSubtitleOriginalLine(lineEl, text, wordIndex) {
   }
 }
 
-/**
- * Renders the side panel's currently highlighted row. Every message refreshes
- * the hide timer; when the panel closes, stops tracking, or changes tabs, the
- * messages stop and the overlay disappears after a few seconds.
+function updateSubtitleToggleState() {
+  const toggle = ytdSubtitleToggle;
+  if (!toggle) return;
+
+  const on = !ytdSubtitleHiddenByUser;
+  const label = on
+    ? "Hide on-video subtitles"
+    : "Show on-video subtitles";
+  toggle.setAttribute("aria-pressed", on ? "true" : "false");
+  toggle.setAttribute("aria-label", label);
+  toggle.title = label;
+  toggle.style.background = on ? "#389500" : "rgba(15, 15, 15, 0.82)";
+  if (toggle._ytdLabel) {
+    toggle._ytdLabel.textContent = on ? "Subtitles" : "Subtitles off";
+  }
+}
+
+function showSubtitleToggle() {
+  if (!ytdSubtitleToggle) return;
+  ytdSubtitleToggle.style.opacity = "1";
+  ytdSubtitleToggle.style.pointerEvents = "auto";
+}
+
+function hideSubtitleToggle() {
+  if (!ytdSubtitleToggle) return;
+  ytdSubtitleToggle.style.opacity = "0";
+  ytdSubtitleToggle.style.pointerEvents = "none";
+}
+
+function resetSubtitleToggleIdleTimer() {
+  if (ytdSubtitleToggleIdleTimer) {
+    clearTimeout(ytdSubtitleToggleIdleTimer);
+  }
+  ytdSubtitleToggleIdleTimer = setTimeout(() => {
+    ytdSubtitleToggleIdleTimer = null;
+    hideSubtitleToggle();
+  }, SUBTITLE_TOGGLE_IDLE_MS);
+}
+
+/*
+ * The panel sends a heartbeat while it mirrors a row. Keep the toggle alive
+ * only while those messages keep arriving, so closing the panel or turning the
+ * setting off does not leave an orphaned button on the player.
  */
-function showVideoSubtitle(message) {
-  if (message?.visible === false) {
-    hideVideoSubtitle();
+function refreshSubtitleToggleActiveTimer() {
+  if (ytdSubtitleToggleActiveTimer) {
+    clearTimeout(ytdSubtitleToggleActiveTimer);
+  }
+  ytdSubtitleToggleActiveTimer = setTimeout(() => {
+    ytdSubtitleToggleActiveTimer = null;
+    removeSubtitleToggle();
+  }, SUBTITLE_TOGGLE_ACTIVE_MS);
+}
+
+/** Single cleanup path for every reason the toggle can go away. */
+function removeSubtitleToggle() {
+  if (ytdSubtitleToggleIdleTimer) {
+    clearTimeout(ytdSubtitleToggleIdleTimer);
+    ytdSubtitleToggleIdleTimer = null;
+  }
+  if (ytdSubtitleToggleActiveTimer) {
+    clearTimeout(ytdSubtitleToggleActiveTimer);
+    ytdSubtitleToggleActiveTimer = null;
+  }
+  if (ytdSubtitleToggle) {
+    ytdSubtitleToggle.remove();
+    ytdSubtitleToggle = null;
+  }
+  document
+    .querySelectorAll(`#${SUBTITLE_TOGGLE_ID}`)
+    .forEach((node) => node.remove());
+}
+
+function handleSubtitleToggleMouseActivity() {
+  if (!ytdSubtitleToggle) return;
+  showSubtitleToggle();
+  resetSubtitleToggleIdleTimer();
+}
+
+function attachSubtitleToggleHover(player) {
+  if (
+    !player ||
+    player._ytdSubtitleToggleHover === SUBTITLE_TOGGLE_HOVER_TOKEN
+  ) {
     return;
   }
+  player._ytdSubtitleToggleHover = SUBTITLE_TOGGLE_HOVER_TOKEN;
 
-  const original = normalizeSubtitleLine(message?.original);
-  const translation = normalizeSubtitleLine(message?.translation);
+  player.addEventListener("mouseenter", handleSubtitleToggleMouseActivity);
+  player.addEventListener("mousemove", handleSubtitleToggleMouseActivity);
+  player.addEventListener("mouseleave", () => {
+    if (ytdSubtitleToggleIdleTimer) {
+      clearTimeout(ytdSubtitleToggleIdleTimer);
+      ytdSubtitleToggleIdleTimer = null;
+    }
+    hideSubtitleToggle();
+  });
+}
+
+/**
+ * Creates (or reuses) the player button that hides and restores the mirrored
+ * subtitle row. Hidden state belongs to this content script, so the panel's
+ * heartbeat can keep running without fighting the user's choice.
+ */
+function ensureSubtitleToggle(player) {
+  if (!player) return null;
+
+  const existing = document.getElementById(SUBTITLE_TOGGLE_ID);
+  if (
+    existing &&
+    existing.isConnected &&
+    existing.parentElement === player &&
+    existing._ytdLabel
+  ) {
+    ytdSubtitleToggle = existing;
+    return existing;
+  }
+
+  // YouTube may replace the player, and an older content-script instance may
+  // have left a button behind. Drop both before creating a fresh one.
+  if (existing) existing.remove();
+  document
+    .querySelectorAll(`#${SUBTITLE_TOGGLE_ID}`)
+    .forEach((node) => node.remove());
+
+  if (
+    window.getComputedStyle(player).position === "static" ||
+    !player.style.position
+  ) {
+    player.style.position = "relative";
+  }
+
+  const toggle = document.createElement("button");
+  toggle.id = SUBTITLE_TOGGLE_ID;
+  toggle.type = "button";
+  toggle.innerHTML = SUBTITLE_TOGGLE_ICON;
+
+  const label = document.createElement("span");
+  label.style.cssText = "margin-left: 6px;";
+  toggle.appendChild(label);
+  toggle._ytdLabel = label;
+
+  toggle.style.cssText = `
+    position: absolute;
+    top: 60px;
+    right: 16px;
+    z-index: 9999;
+    display: flex;
+    align-items: center;
+    padding: 8px 14px;
+    background: #389500;
+    color: #ffffff;
+    border: none;
+    border-radius: 999px;
+    font-family: system-ui, -apple-system, "Roboto", sans-serif;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.2px;
+    line-height: 1;
+    cursor: pointer;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.18s ease, background 0.18s ease, box-shadow 0.18s ease;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.3);
+  `;
+
+  toggle.addEventListener("mouseenter", () => {
+    showSubtitleToggle();
+    resetSubtitleToggleIdleTimer();
+    toggle.style.background = ytdSubtitleHiddenByUser
+      ? "rgba(0, 0, 0, 0.92)"
+      : "#2f7d00";
+  });
+
+  toggle.addEventListener("mouseleave", () => {
+    updateSubtitleToggleState();
+    resetSubtitleToggleIdleTimer();
+  });
+
+  toggle.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+
+    ytdSubtitleHiddenByUser = !ytdSubtitleHiddenByUser;
+    updateSubtitleToggleState();
+
+    if (ytdSubtitleHiddenByUser) {
+      hideVideoSubtitle();
+    } else {
+      renderSubtitlePayload(ytdLastSubtitlePayload);
+    }
+
+    showSubtitleToggle();
+    resetSubtitleToggleIdleTimer();
+  });
+
+  player.appendChild(toggle);
+  ytdSubtitleToggle = toggle;
+  attachSubtitleToggleHover(player);
+  updateSubtitleToggleState();
+  return toggle;
+}
+
+/**
+ * Draws one row and arms its own hide timer. Heartbeats and the player toggle
+ * share this path, so a restored row still expires when messages stop.
+ */
+function renderSubtitlePayload(payload) {
+  const original = normalizeSubtitleLine(payload?.original);
+  const translation = normalizeSubtitleLine(payload?.translation);
   if (!original && !translation) {
     hideVideoSubtitle();
     return;
@@ -897,15 +1114,59 @@ function showVideoSubtitle(message) {
   if (ytdSubtitleOverlayTimer) clearTimeout(ytdSubtitleOverlayTimer);
   ytdSubtitleOverlayTimer = setTimeout(hideVideoSubtitle, SUBTITLE_HIDE_AFTER_MS);
 
-  renderSubtitleOriginalLine(
-    overlay._ytdOriginal,
-    original,
-    message?.wordIndex,
-  );
+  renderSubtitleOriginalLine(overlay._ytdOriginal, original, payload?.wordIndex);
   overlay._ytdOriginal.style.display = original ? "block" : "none";
   overlay._ytdTranslation.textContent = translation;
   overlay._ytdTranslation.style.display = translation ? "block" : "none";
   overlay.style.display = "block";
+}
+
+/**
+ * Renders the side panel's currently highlighted row. Every message refreshes
+ * the hide timer; when the panel closes, stops tracking, or changes tabs, the
+ * messages stop and the overlay disappears after a few seconds.
+ */
+function showVideoSubtitle(message) {
+  if (message?.enabled === false) {
+    // The setting was turned off. Drop the toggle and start fresh next time.
+    ytdSubtitleHiddenByUser = false;
+    ytdLastSubtitlePayload = null;
+    removeSubtitleToggle();
+    hideVideoSubtitle();
+    return;
+  }
+
+  if (message?.visible === false) {
+    // Ads, a tab switch, or no active row. Leave the toggle alone; its active
+    // timer removes it once the panel stops sending.
+    hideVideoSubtitle();
+    return;
+  }
+
+  const original = normalizeSubtitleLine(message?.original);
+  const translation = normalizeSubtitleLine(message?.translation);
+  if (!original && !translation) {
+    hideVideoSubtitle();
+    return;
+  }
+
+  // Keep the button alive across user-hidden rows: the heartbeat must keep
+  // refreshing the active timer or the user could not turn subtitles back on.
+  ensureSubtitleToggle(findPlayerContainer());
+  if (ytdSubtitleToggle) refreshSubtitleToggleActiveTimer();
+
+  ytdLastSubtitlePayload = {
+    original,
+    translation,
+    wordIndex: message?.wordIndex,
+  };
+
+  if (ytdSubtitleHiddenByUser) {
+    updateSubtitleToggleState();
+    return;
+  }
+
+  renderSubtitlePayload(ytdLastSubtitlePayload);
 }
 
 function refreshSubtitleOverlayScale() {
@@ -1063,7 +1324,11 @@ document.addEventListener("yt-navigate-finish", () => {
   const existingToast = document.getElementById("ytd-note-toast");
   if (existingToast) existingToast.remove();
 
-  // The new page has no active row yet; hide the mirrored subtitle.
+  // The new page has no active row yet; hide the mirrored subtitle and start
+  // the next video with subtitles shown again.
+  removeSubtitleToggle();
+  ytdSubtitleHiddenByUser = false;
+  ytdLastSubtitlePayload = null;
   hideVideoSubtitle();
   document
     .querySelectorAll(`#${SUBTITLE_OVERLAY_ID}`)

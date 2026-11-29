@@ -2528,7 +2528,7 @@ async function loadSubtitleOverlayPreference() {
   } catch (_error) {
     subtitleOverlayEnabled = false;
   }
-  if (!subtitleOverlayEnabled) hideSubtitleOverlayOnPage();
+  if (!subtitleOverlayEnabled) hideSubtitleOverlayOnPage(true);
 }
 
 function setupSubtitleOverlayPreferenceListener() {
@@ -2539,12 +2539,16 @@ function setupSubtitleOverlayPreferenceListener() {
     if (areaName !== "local" || !Object.hasOwn(changes, "ytd_settings")) return;
     subtitleOverlayEnabled =
       changes.ytd_settings?.newValue?.subtitleOverlayEnabled === true;
-    if (!subtitleOverlayEnabled) hideSubtitleOverlayOnPage();
+    if (!subtitleOverlayEnabled) hideSubtitleOverlayOnPage(true);
   });
 }
 
 async function sendVideoSubtitleMessage(payload) {
-  const message = { action: "showVideoSubtitle", ...payload };
+  const message = {
+    action: "showVideoSubtitle",
+    ...payload,
+    enabled: subtitleOverlayEnabled,
+  };
 
   if (youtubeTabId) {
     try {
@@ -2565,8 +2569,8 @@ async function sendVideoSubtitleMessage(payload) {
   }
 }
 
-function hideSubtitleOverlayOnPage() {
-  if (!subtitleOverlayVisible && !lastSubtitleOverlayKey) return;
+function hideSubtitleOverlayOnPage(force = false) {
+  if (!force && !subtitleOverlayVisible && !lastSubtitleOverlayKey) return;
   subtitleOverlayVisible = false;
   lastSubtitleOverlayKey = "";
   lastSubtitleOverlaySentAt = 0;

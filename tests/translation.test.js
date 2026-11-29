@@ -1154,6 +1154,7 @@ test("the side panel mirrors its highlighted row to the video", async () => {
   assert.equal(sent[0].payload.action, "showVideoSubtitle");
   assert.equal(sent[0].payload.original, "Hello.");
   assert.equal(sent[0].payload.translation, "你好。");
+  assert.equal(sent[0].payload.enabled, true);
 
   // An unchanged row only heartbeats, so it is not resent immediately.
   helpers.syncSubtitleOverlayFromActiveRow();
@@ -1164,6 +1165,26 @@ test("the side panel mirrors its highlighted row to the video", async () => {
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(sent.length, 2);
   assert.equal(sent[1].payload.visible, false);
+});
+
+test("turning the setting off clears the on-video subtitle mirror", async () => {
+  const sent = [];
+  const helpers = loadSidepanelHelpers({
+    storageSeed: { ytd_settings: { subtitleOverlayEnabled: false } },
+    sendMessage: async (message) => {
+      sent.push(message);
+      return { success: true };
+    },
+  });
+
+  await helpers.loadSubtitleOverlayPreference();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].action, "relayToContent");
+  assert.equal(sent[0].payload.action, "showVideoSubtitle");
+  assert.equal(sent[0].payload.visible, false);
+  assert.equal(sent[0].payload.enabled, false);
 });
 
 test("subtitle mirror lines follow the panel language mode", () => {

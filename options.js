@@ -30,7 +30,7 @@ const YTD_OPTIONS = (() => {
       subtitleOverlayLabel:
         "Show the highlighted transcript row on the video",
       subtitleOverlayHelp:
-        "Mirrors the row currently highlighted in the Transcript tab onto the video, using the same English and Chinese lines the panel shows. Keep the Digest side panel open on Transcript while you watch. It adds no extra AI requests. Turn off YouTube's own captions to avoid overlapping text.",
+        "Mirrors the row currently highlighted in the Transcript tab onto the video, using the same English and Chinese lines the panel shows. Keep the Digest side panel open on Transcript while you watch. It adds no extra AI requests. Use the Subtitles button on the player to hide or restore it at any time. Turn off YouTube's own captions to avoid overlapping text.",
       subtitleSaved:
         "Saved. The on-video subtitle mirror now follows this toggle.",
       saveSettings: "Save settings",
@@ -105,7 +105,7 @@ const YTD_OPTIONS = (() => {
       onVideoSubtitles: "视频内字幕",
       subtitleOverlayLabel: "在视频上显示侧边栏当前高亮的字幕行",
       subtitleOverlayHelp:
-        "把侧边栏 Transcript 中当前高亮的那一行同步显示到视频上，英文和中文与面板完全一致。观看时请让侧边栏保持打开并停留在 Transcript。不会产生额外的 AI 请求。请关闭 YouTube 自带字幕，避免文字重叠。",
+        "把侧边栏 Transcript 中当前高亮的那一行同步显示到视频上，英文和中文与面板完全一致。观看时请让侧边栏保持打开并停留在 Transcript。不会产生额外的 AI 请求。播放器上会出现 Subtitles 按钮，可随时隐藏或恢复。请关闭 YouTube 自带字幕，避免文字重叠。",
       subtitleSaved: "已保存。视频内字幕会立即跟随此开关。",
       saveSettings: "保存设置",
       localRemix: "本地改造",
